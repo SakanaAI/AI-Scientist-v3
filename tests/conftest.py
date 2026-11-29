@@ -1,10 +1,13 @@
 """Keep in-process entrypoint scratch settings local to each test."""
+import atexit
+import inspect
 import os
 from pathlib import Path
 import stat
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -22,8 +25,6 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     if config.option.basetemp is not None or hasattr(config, "workerinput"):
         return
-    from _pytest.pathlib import make_numbered_dir_with_cleanup
-
     root = Path(tempfile.gettempdir()) / f"agsci-{os.getuid()}"
     try:
         root.mkdir(mode=0o700, exist_ok=True)
@@ -34,12 +35,31 @@ def pytest_configure(config: pytest.Config) -> None:
             or stat.S_IMODE(metadata.st_mode) != 0o700
         ):
             return
-        run = make_numbered_dir_with_cleanup(
-            root=root, prefix="t", keep=3, lock_timeout=172800, mode=0o700
-        )
+        run = _make_run_dir(root)
     except OSError:
         return
     config.option.basetemp = run / "pt"
+
+
+def _make_run_dir(root: Path) -> Path:
+    """Create the numbered run dir across pytest's private API drift.
+
+    pytest 9.2 added a required ``register`` cleanup callback to
+    ``make_numbered_dir_with_cleanup``; older versions reject the argument.
+    """
+    from _pytest.pathlib import make_numbered_dir_with_cleanup
+
+    make_run_dir: Any = make_numbered_dir_with_cleanup
+    kwargs: dict[str, Any] = {
+        "root": root,
+        "prefix": "t",
+        "keep": 3,
+        "lock_timeout": 172800,
+        "mode": 0o700,
+    }
+    if "register" in inspect.signature(make_numbered_dir_with_cleanup).parameters:
+        kwargs["register"] = atexit.register
+    return make_run_dir(**kwargs)
 
 
 @pytest.fixture(autouse=True)
