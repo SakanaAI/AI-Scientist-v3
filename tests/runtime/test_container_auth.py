@@ -135,6 +135,66 @@ def test_seed_auth_into_home_copies_only_the_agents_credentials_and_allowlists_s
     assert "OPENAI_API_KEY" not in run.stdout.split()
 
 
+def test_seed_auth_into_home_preserves_refreshed_oauth_credentials_and_updates_when_host_newer(
+    tmp_path: Path,
+) -> None:
+    auth_root = tmp_path / "auth"
+    home_dir = tmp_path / "workspace" / ".agent_home"
+    claude_src = auth_root / ".claude/.credentials.json"
+    claude_src.parent.mkdir(parents=True)
+    claude_src.write_text('{"claudeAiOauth":{"refreshToken":"initial"}}\n', encoding="utf-8")
+    os.utime(claude_src, (1_700_000_000, 1_700_000_000))
+
+    # initial seed copies host credentials and preserves mtime
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(home_dir))}\n")
+    claude_dst = home_dir / ".claude/.credentials.json"
+    assert json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "initial"
+
+    # in-container OAuth refresh rotates the token inside .agent_home
+    claude_dst.write_text('{"claudeAiOauth":{"refreshToken":"rotated-in-session"}}\n', encoding="utf-8")
+    os.utime(claude_dst, (1_700_000_100, 1_700_000_100))
+
+    # next stage re-seeding must not overwrite the rotated token with the stale host file
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(home_dir))}\n")
+    assert json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "rotated-in-session"
+
+    # re-authenticating on the host (newer mtime) updates .agent_home
+    claude_src.write_text('{"claudeAiOauth":{"refreshToken":"reauthenticated-on-host"}}\n', encoding="utf-8")
+    os.utime(claude_src, (1_700_000_200, 1_700_000_200))
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(home_dir))}\n")
+    assert (
+        json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"]
+        == "reauthenticated-on-host"
+    )
+
+    # empty or symlinked destination credentials are never preserved
+    claude_dst.write_text("", encoding="utf-8")
+    os.utime(claude_dst, (1_700_000_300, 1_700_000_300))
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(home_dir))}\n")
+    assert (
+        json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"]
+        == "reauthenticated-on-host"
+    )
+
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"untouched":true}\n', encoding="utf-8")
+    claude_dst.unlink()
+    claude_dst.symlink_to(victim)
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(home_dir))}\n")
+    assert not claude_dst.is_symlink()
+    assert victim.read_text(encoding="utf-8") == '{"untouched":true}\n'
+
+    # repeated directory seeding does not nest opencode/opencode
+    opencode_src = auth_root / ".config/opencode"
+    opencode_src.mkdir(parents=True)
+    (opencode_src / "config.json").write_text('{"ok":true}\n', encoding="utf-8")
+    opencode_home = tmp_path / "opencode-home"
+    _ok(f"seed_auth_into_home opencode {q(str(auth_root))} {q(str(opencode_home))}\n")
+    _ok(f"seed_auth_into_home opencode {q(str(auth_root))} {q(str(opencode_home))}\n")
+    assert (opencode_home / ".config/opencode/config.json").is_file()
+    assert not (opencode_home / ".config/opencode/opencode").exists()
+
+
 def test_subscription_seed_bridges_codex_auth_and_pi_home_receives_versioned_catalog(tmp_path: Path) -> None:
     # subscription seed bridges codex auth into each agent's native schema
     for agent, relative_path, provider in AGENT_AUTH_PATHS:

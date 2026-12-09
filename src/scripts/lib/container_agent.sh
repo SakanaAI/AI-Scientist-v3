@@ -890,13 +890,28 @@ seed_auth_into_home() {
     src="$auth_root/$rel"
     dst="$home_dir/$rel"
     if [ -f "$src" ]; then
+      case "$agent:$rel" in
+        claude:.claude/.credentials.json|claude:.claude/auth.json|codex:.codex/auth.json|pi:.pi/agent/auth.json)
+          # Preserve in-session OAuth token refreshes: if the container home
+          # already has a non-empty regular credential file that is at least as
+          # new as the host source, do not overwrite a rotated refresh token.
+          if [ -f "$dst" ] && [ ! -L "$dst" ] && [ -s "$dst" ] && [ ! "$src" -nt "$dst" ]; then
+            continue
+          fi
+          ;;
+      esac
       destination_parent="$(dirname "$dst")" || return $?
       mkdir -p "$destination_parent" || return $?
-      cp "$src" "$dst" || return $?
+      if [ -L "$dst" ] || { [ -f "$dst" ] && [ ! -w "$dst" ]; }; then
+        rm -f "$dst" || return $?
+      fi
+      cp -p "$src" "$dst" || return $?
     elif [ -d "$src" ]; then
-      destination_parent="$(dirname "$dst")" || return $?
-      mkdir -p "$destination_parent" || return $?
-      cp -R "$src" "$dst" || return $?
+      if [ -L "$dst" ]; then
+        rm -f "$dst" || return $?
+      fi
+      mkdir -p "$dst" || return $?
+      cp -R "$src/." "$dst" || return $?
     fi
   done <<< "$seed_paths"
 
