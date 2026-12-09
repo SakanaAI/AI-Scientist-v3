@@ -11,7 +11,7 @@ from typing import Any
 
 from .checkpoint_security import redact_sensitive_text
 
-_MAX_LOG_TAIL_BYTES = 16 * 1024
+_MAX_LOG_TAIL_BYTES = 64 * 1024
 _DEFAULT_MAX_DETAIL_CHARS = 300
 _LOGGING_TO_RE = re.compile(r"^Logging to:\s*(.+?)\s*$")
 _WRAPPER_BANNER_PREFIXES = (
@@ -29,6 +29,7 @@ _WRAPPER_BANNER_PREFIXES = (
     "Container session:",
     "Container env file:",
     "Tokens ·",
+    "[wrapper] unmanaged_evaluation_outputs_removed",
 )
 
 
@@ -59,8 +60,13 @@ def find_agent_log_path(wrapper_output: str, workspace: Path | None) -> Path | N
         if not match:
             continue
         candidate = Path(match.group(1))
+        if not (
+            candidate.name.endswith(".log")
+            and candidate.name.startswith(("idea_agent_", "agent_"))
+        ):
+            continue
         if _is_regular_in_directory(candidate, workspace_root):
-            return candidate
+            return workspace_root / candidate.name
 
     candidates: list[tuple[int, str, Path]] = []
     try:
@@ -89,7 +95,7 @@ def find_agent_log_path(wrapper_output: str, workspace: Path | None) -> Path | N
 def read_log_tail_no_follow(path: Path, *, max_bytes: int = _MAX_LOG_TAIL_BYTES) -> str:
     """Read at most ``max_bytes`` from the end of a regular non-symlink log file."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     parent_fd = -1
     file_fd = -1
     try:
@@ -109,7 +115,13 @@ def read_log_tail_no_follow(path: Path, *, max_bytes: int = _MAX_LOG_TAIL_BYTES)
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        raw = b"".join(chunks)
+        if start_offset > 0:
+            newline_index = raw.find(b"\n")
+            if newline_index < 0:
+                return ""
+            raw = raw[newline_index + 1 :]
+        return raw.decode("utf-8", errors="replace")
     except OSError:
         return ""
     finally:
@@ -200,7 +212,7 @@ def extract_failure_detail(text: str, *, max_chars: int = _DEFAULT_MAX_DETAIL_CH
             continue
         try:
             parsed = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             continue
         if not isinstance(parsed, dict):
             continue
@@ -214,7 +226,7 @@ def extract_failure_detail(text: str, *, max_chars: int = _DEFAULT_MAX_DETAIL_CH
             try:
                 if isinstance(json.loads(line), dict):
                     continue
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 pass
         if any(line.startswith(prefix) for prefix in _WRAPPER_BANNER_PREFIXES):
             continue
@@ -223,19 +235,39 @@ def extract_failure_detail(text: str, *, max_chars: int = _DEFAULT_MAX_DETAIL_CH
     return ""
 
 
+def _last_result_succeeded(text: str) -> bool:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if str(parsed.get("type") or "").strip().lower() != "result":
+            continue
+        subtype = str(parsed.get("subtype") or "").strip().lower()
+        return parsed.get("is_error") is False or subtype == "success"
+    return False
+
+
 def diagnose_agent_process_failure(
     wrapper_output: str,
     workspace: Path | None,
     *,
     max_chars: int = _DEFAULT_MAX_DETAIL_CHARS,
 ) -> tuple[str, Path | None]:
-    """Extract a redacted failure detail from the agent log or wrapper output."""
+    """Extract a redacted failure detail from wrapper output or the agent log."""
     agent_log_path = find_agent_log_path(wrapper_output, workspace)
+    wrapper_detail = extract_failure_detail(wrapper_output, max_chars=max_chars)
+    if wrapper_detail:
+        return wrapper_detail, agent_log_path
     if agent_log_path is not None:
-        detail = extract_failure_detail(
-            read_log_tail_no_follow(agent_log_path),
-            max_chars=max_chars,
-        )
-        if detail:
-            return detail, agent_log_path
-    return extract_failure_detail(wrapper_output, max_chars=max_chars), agent_log_path
+        agent_tail = read_log_tail_no_follow(agent_log_path)
+        if not _last_result_succeeded(agent_tail):
+            detail = extract_failure_detail(agent_tail, max_chars=max_chars)
+            if detail:
+                return detail, agent_log_path
+    return "", agent_log_path

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 from src.investigation import cli as investigation_cli
 from src.investigation.agent_failure_diagnostics import (
+    _MAX_LOG_TAIL_BYTES,
     diagnose_agent_process_failure,
     extract_failure_detail,
     find_agent_log_path,
+    read_log_tail_no_follow,
 )
 from src.investigation.checkpoint_security import redact_sensitive_text
 from src.investigation.event_logging import EventLogger
@@ -123,6 +126,99 @@ def test_diagnose_agent_process_failure_reads_agent_log_and_rejects_symlinks(tmp
     )
     assert found_log is None
     assert detail == "docker: Error response from daemon: container stopped"
+
+
+def test_read_log_tail_drops_truncated_leading_line_handles_fifo_and_recursion(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "large_ws"
+    workspace.mkdir()
+    agent_log = workspace / "agent_claude_20261125_174000.log"
+    # Giant JSON line whose secret key falls before start_offset, leaving only value bytes at cut point
+    pad = "a" * (_MAX_LOG_TAIL_BYTES + 2048)
+    chopped_secret = "secret_value_without_key_prefix_9876543210"
+    giant_json = json.dumps({"type": "system", "pad": pad, "api_key": chopped_secret})
+    tail_event = json.dumps({"type": "usage", "output_tokens": 0})
+    agent_log.write_text(giant_json + "\n" + tail_event + "\n", encoding="utf-8")
+
+    tail = read_log_tail_no_follow(agent_log)
+    assert chopped_secret not in tail
+    assert extract_failure_detail(tail) == ""
+
+    # Single giant line > _MAX_LOG_TAIL_BYTES with no newline returns empty string
+    no_newline_log = workspace / "agent_claude_nonl.log"
+    no_newline_log.write_text("x" * (_MAX_LOG_TAIL_BYTES + 4096), encoding="utf-8")
+    assert read_log_tail_no_follow(no_newline_log) == ""
+
+    # FIFO does not block read_log_tail_no_follow
+    fifo_log = workspace / "agent_claude_fifo.log"
+    os.mkfifo(fifo_log)
+    assert read_log_tail_no_follow(fifo_log) == ""
+
+    # Deeply nested JSON triggering RecursionError does not crash
+    deep = "{" * 2000 + "}" * 2000
+    assert extract_failure_detail(deep + "\nreal failure line\n") == "real failure line"
+
+
+def test_wrapper_validation_timeout_and_canonical_workspace_precedence(tmp_path: Path) -> None:
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "link_ws"
+    link_ws.symlink_to(real_ws, target_is_directory=True)
+
+    agent_log = real_ws / "idea_agent_claude_20261125_174100.log"
+    agent_log.write_text(
+        "some earlier stderr noise\n"
+        + json.dumps({"type": "result", "subtype": "success", "is_error": False})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Non-agent filenames in Logging to: are rejected; symlinked workspace resolves canonically
+    other_file = real_ws / "prompt.md"
+    other_file.write_text("not a log\n", encoding="utf-8")
+    assert find_agent_log_path(f"Logging to: {other_file}\n", real_ws) == agent_log
+    assert find_agent_log_path(f"Logging to: {link_ws / agent_log.name}\n", link_ws) == agent_log
+
+    # Post-agent validation error is not shadowed by the agent log
+    wrapper_validation = (
+        f"Idea directory: {link_ws}\n"
+        f"Logging to: {link_ws / agent_log.name}\n"
+        "Invalid idea artifacts: missing target_rubrics\n"
+    )
+    detail, found = diagnose_agent_process_failure(wrapper_validation, link_ws)
+    assert found == agent_log
+    assert detail == "Invalid idea artifacts: missing target_rubrics"
+
+    # Wrapper timeout is not shadowed by the agent log
+    wrapper_timeout = (
+        f"Logging to: {agent_log}\n"
+        "[wrapper] src/scripts/idea.sh timed out after 3600 seconds; grace=10 seconds; elapsed=3600.1s.\n"
+    )
+    detail, _ = diagnose_agent_process_failure(wrapper_timeout, real_ws)
+    assert "timed out after 3600 seconds" in detail
+
+    # Agent log whose last result succeeded is not misreported as an error when wrapper has only banners
+    wrapper_banners = (
+        f"Logging to: {agent_log}\n"
+        "[wrapper] unmanaged_evaluation_outputs_removed roots=1 bytes=128\n"
+    )
+    detail, _ = diagnose_agent_process_failure(wrapper_banners, real_ws)
+    assert detail == ""
+
+    # Unmanaged-output cleanup banner does not hide an actual agent failure
+    failed_log = real_ws / "agent_claude_20261125_174200.log"
+    failed_log.write_text(
+        json.dumps({"type": "result", "is_error": True, "result": "401 authentication_error"}) + "\n",
+        encoding="utf-8",
+    )
+    wrapper_with_cleanup = (
+        f"Logging to: {failed_log}\n"
+        "[wrapper] unmanaged_evaluation_outputs_removed roots=2 bytes=512\n"
+    )
+    detail, found = diagnose_agent_process_failure(wrapper_with_cleanup, real_ws)
+    assert found == failed_log
+    assert detail == "401 authentication_error"
 
 
 def test_human_renderer_surfaces_detail_and_agent_log_path_on_process_failures(
