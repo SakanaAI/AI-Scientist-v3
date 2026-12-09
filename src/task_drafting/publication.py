@@ -46,6 +46,7 @@ from src.investigation.program_spec import ProgramSpecError, load_program_spec, 
 from src.investigation.checkpoint_security import report_sensitive_path
 from src.investigation.task_alignment import TaskAlignmentError, load_task_alignment_report
 from src.investigation.task_contract import TaskContractError, load_task_contract
+from src.variants_pipeline.deliverables import TASK_DELIVERABLES_FILENAME
 
 _CONTRACT_PATH = Path("task_contract.json")
 _MARKER_PATH = Path(".agentic_task_validation.json")
@@ -480,6 +481,7 @@ def _reject_reserved_artifact(relative: Path) -> None:
         _PUBLICATION_PATH,
         _QUALIFICATION_PATH,
         Path(TASK_COPY_IGNORE_FILENAME),
+        Path(TASK_DELIVERABLES_FILENAME),
         Path(".agentic_runtime.json"),
     }
     if (

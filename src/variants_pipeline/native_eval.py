@@ -23,7 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,11 @@ from .host_eval import (
     _write_json,
     discard_evaluation_artifacts,
     resolve_host_python,
+)
+from .deliverables import (
+    load_task_deliverables,
+    promoted_deliverables_in_dir,
+    reject_overlapping_task_and_bundle,
 )
 from .sandbox_outputs import canonicalize_results, copy_promotable_results
 
@@ -87,13 +92,17 @@ def evaluate_variant_program_natively(
     task_bundle_dir = task_bundle_dir.resolve()
     evaluate_py = evaluator_source_dir.resolve() / "evaluate.py"
     task_source_dir = task_source_dir.resolve()
+    reject_overlapping_task_and_bundle(task_source_dir, task_bundle_dir)
     if not evaluate_py.is_file():
         raise ValueError(f"missing sealed evaluator: {evaluate_py}")
     if not python_bin.is_file():
         raise ValueError(f"missing evaluator Python: {python_bin}")
     if is_contract_task(task_source_dir):
         raise ValueError("contract tasks evaluate only in the sealed Docker sandbox")
-    program_dir, entrypoint_rel = _validate_candidate(task_bundle_dir, program_index)
+    deliverable_paths = load_task_deliverables(task_source_dir)
+    program_dir, entrypoint_rel = _validate_candidate(
+        task_bundle_dir, program_index, deliverable_paths=deliverable_paths
+    )
     environment = dict(environment or {})
     scratch = Path(tempfile.mkdtemp(prefix="variant-native-eval-"))
     try:
@@ -103,6 +112,7 @@ def evaluate_variant_program_natively(
             command=_command(python_bin, evaluate_py, program_dir / entrypoint_rel, scratch),
             environment=_evaluator_environment(scratch, environment, task_source_dir, python_bin),
             timeout_seconds=timeout_seconds,
+            deliverable_paths=deliverable_paths,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)  # never masks the result or a stop signal
@@ -127,6 +137,7 @@ def _evaluate_in(
     command: list[str],
     environment: dict[str, str],
     timeout_seconds: int,
+    deliverable_paths: Iterable[str] = (),
 ) -> HostEvaluationResult:
     results, log_path = scratch / "results", scratch / "evaluator.log"
     results.mkdir(mode=0o700)
@@ -153,15 +164,19 @@ def _evaluate_in(
         assert run.returncode is not None
         if run.returncode != 0:
             raise SandboxEvaluationError(run.returncode, command, diagnostic)
-        _promote(results, program_dir, environment, log_tail)
+        promoted_deliverables = _promote(
+            results, program_dir, environment, log_tail, deliverable_paths=deliverable_paths
+        )
         metrics = _load_mapping(program_dir / "metrics.json")
         correct_payload = _load_mapping(program_dir / "correct.json")
         if not metrics or not correct_payload:
             raise RuntimeError(f"native evaluation of {program_dir.name} produced invalid artifacts")
         manifest.update(finished_at=_utc_now(), returncode=run.returncode)
+        if promoted_deliverables:
+            manifest["promoted_deliverables"] = list(promoted_deliverables)
         _write_json(manifest_path, manifest)
     except BaseException:
-        discard_evaluation_artifacts(program_dir)
+        discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         raise
     return HostEvaluationResult(
         returncode=run.returncode,
@@ -191,7 +206,14 @@ def _evaluator_environment(
     return env
 
 
-def _promote(results: Path, program_dir: Path, environment: Mapping[str, str], log_tail: str) -> None:
+def _promote(
+    results: Path,
+    program_dir: Path,
+    environment: Mapping[str, str],
+    log_tail: str,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> tuple[str, ...]:
     """The sandbox's promotion contract: canonicalize, copy the allowlist, validate, promote.
 
     The harness's own log tail is written only into the fresh, harness-owned staging directory,
@@ -200,14 +222,16 @@ def _promote(results: Path, program_dir: Path, environment: Mapping[str, str], l
     canonicalize_results(results, program_dir.name, environment)
     staged = program_dir / ".harness_results"
     staged.mkdir(mode=0o700)
-    copy_promotable_results(results, staged)
+    copy_promotable_results(results, staged, deliverable_paths=deliverable_paths)
     staged_log = staged / _STDOUT_LOG
     staged_log.unlink(missing_ok=True)
     descriptor = os.open(staged_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "wb") as sink:
         sink.write(log_tail.encode("utf-8"))
-    _validate_staged_results(staged, program_dir, environment)
+    _validate_staged_results(staged, program_dir, environment, deliverable_paths=deliverable_paths)
+    promoted_deliverables = promoted_deliverables_in_dir(staged, deliverable_paths)
     _promote_results(staged, program_dir)
+    return promoted_deliverables
 
 
 def _tail(log: Any, limit: int) -> str:

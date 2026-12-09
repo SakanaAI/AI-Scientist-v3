@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
+from src.variants_pipeline.deliverables import normalize_deliverable_paths
+
 from .task_contract_types import (
     Artifact,
     Candidate,
@@ -401,10 +403,22 @@ def parse_task_contract(value: object) -> TaskContract:
     if any(not _path_is_within(path, "program_0") for path in candidate.editable_paths):
         raise TaskContractError("candidate editable paths must be inside program_0")
 
-    evaluator_data = _mapping(data["evaluators"], "evaluators", {"search", "final"})
+    evaluator_data = _mapping_with_optional(
+        data["evaluators"], "evaluators", {"search", "final"}, {"deliverables"}
+    )
+    raw_deliverables = evaluator_data.get("deliverables", [])
+    if not isinstance(raw_deliverables, list):
+        raise TaskContractError("evaluators.deliverables must be an array")
+    try:
+        deliverables = normalize_deliverable_paths(
+            raw_deliverables, label="evaluators.deliverables"
+        )
+    except ValueError as exc:
+        raise TaskContractError(str(exc)) from exc
     evaluators = Evaluators(
         safe_contract_relative_path(evaluator_data["search"], "evaluators.search"),
         safe_contract_relative_path(evaluator_data["final"], "evaluators.final"),
+        deliverables,
     )
     if evaluators.search == evaluators.final:
         raise TaskContractError("search and final evaluator paths must differ")

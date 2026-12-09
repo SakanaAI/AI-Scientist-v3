@@ -13,12 +13,19 @@ import socket
 import stat
 import subprocess
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from src.pipeline.downstream_selection import resolve_downstream_program
+from src.variants_pipeline.deliverables import (
+    deliverable_parent_dirs,
+    normalize_deliverable_paths,
+    promoted_deliverables_in_dir,
+    prune_empty_deliverable_dirs,
+)
 
 from .broker_storage import broker_root, ensure_broker_root, reject_legacy_broker_directory
 from .candidate_broker import (
@@ -283,16 +290,39 @@ def _seal_results(root: Path) -> None:
 
 
 def _validate_metrics(
-    results_dir: Path, declared_names: tuple[str, ...]
+    results_dir: Path,
+    declared_names: tuple[str, ...],
+    *,
+    deliverable_paths: Iterable[str] = (),
 ) -> tuple[dict[str, Any], bool]:
     try:
-        result_entries = {path.name for path in results_dir.iterdir()}
+        entries = list(results_dir.rglob("*"))
     except OSError as exc:
         raise FinalEvaluationError("final results directory is unavailable") from exc
     from src.investigation.evaluation_evidence import EVIDENCE_FILENAME, load_evaluation_evidence
 
+    try:
+        normalized_deliverables = normalize_deliverable_paths(deliverable_paths)
+    except ValueError as exc:
+        raise FinalEvaluationError(f"invalid final deliverables: {exc}") from exc
     required = {"metrics.json", "correct.json"}
-    if not required <= result_entries or result_entries - (required | {EVIDENCE_FILENAME}):
+    allowed_files = required | {EVIDENCE_FILENAME} | set(normalized_deliverables)
+    allowed_dirs = deliverable_parent_dirs(normalized_deliverables)
+    seen_files: set[str] = set()
+    for path in entries:
+        relative = path.relative_to(results_dir).as_posix()
+        if path.is_symlink():
+            raise FinalEvaluationError("final evaluator emitted undeclared result artifacts")
+        if relative in allowed_dirs:
+            if not path.is_dir():
+                raise FinalEvaluationError("final evaluator emitted undeclared result artifacts")
+        elif relative in allowed_files:
+            if not path.is_file():
+                raise FinalEvaluationError("final evaluator emitted undeclared result artifacts")
+            seen_files.add(relative)
+        else:
+            raise FinalEvaluationError("final evaluator emitted undeclared result artifacts")
+    if not required <= seen_files:
         raise FinalEvaluationError("final evaluator emitted undeclared result artifacts")
     try:
         load_evaluation_evidence(results_dir)
@@ -327,6 +357,32 @@ def _expect_exact_fields(value: dict[str, Any], expected: set[str], label: str) 
         raise FinalEvaluationError(f"{label} has unexpected fields: {sorted(unexpected)!r}")
 
 
+def _expect_fields_with_optional(
+    value: dict[str, Any], required: set[str], optional: set[str], label: str
+) -> None:
+    missing = required - value.keys()
+    unexpected = value.keys() - required - optional
+    if missing:
+        raise FinalEvaluationError(f"{label} missing fields: {sorted(missing)!r}")
+    if unexpected:
+        raise FinalEvaluationError(f"{label} has unexpected fields: {sorted(unexpected)!r}")
+
+
+def _manifest_promoted_deliverables(manifest: dict[str, Any]) -> tuple[str, ...]:
+    if "promoted_deliverables" not in manifest:
+        return ()
+    raw = manifest["promoted_deliverables"]
+    if not isinstance(raw, list) or not raw:
+        raise FinalEvaluationError("invalid final manifest promoted_deliverables")
+    try:
+        normalized = normalize_deliverable_paths(raw, label="promoted_deliverables")
+    except ValueError as exc:
+        raise FinalEvaluationError(f"invalid final manifest promoted_deliverables: {exc}") from exc
+    if list(normalized) != raw:
+        raise FinalEvaluationError("invalid final manifest promoted_deliverables")
+    return normalized
+
+
 def _validate_digest(value: Any, label: str) -> str:
     if not isinstance(value, str) or _DIGEST_RE.fullmatch(value) is None:
         raise FinalEvaluationError(f"invalid {label}")
@@ -351,7 +407,9 @@ def verify_final_manifest(
     elif schema_version == 2:
         _expect_exact_fields(manifest, _FINAL_MANIFEST_V2_FIELDS, "final manifest")
     elif schema_version == 3:
-        _expect_exact_fields(manifest, _FINAL_MANIFEST_V3_FIELDS, "final manifest")
+        _expect_fields_with_optional(
+            manifest, _FINAL_MANIFEST_V3_FIELDS, {"promoted_deliverables"}, "final manifest"
+        )
     else:
         raise FinalEvaluationError("final manifest has an unsupported schema version")
     if manifest["status"] != "completed":
@@ -403,7 +461,14 @@ def verify_final_manifest(
     )
     if manifest["results_tree_sha256"] != results_digest:
         raise FinalEvaluationError("final results digest mismatch")
-    result_metrics, result_correct = _validate_metrics(results_dir, declared_names)
+    manifest_deliverables = (
+        _manifest_promoted_deliverables(manifest) if schema_version == 3 else ()
+    )
+    result_metrics, result_correct = _validate_metrics(
+        results_dir, declared_names, deliverable_paths=manifest_deliverables
+    )
+    if promoted_deliverables_in_dir(results_dir, manifest_deliverables) != manifest_deliverables:
+        raise FinalEvaluationError("final manifest deliverables differ from sealed results")
     if result_metrics != manifest["metrics"]:
         raise FinalEvaluationError("final manifest metrics differ from sealed results")
     if result_correct is not correct:
@@ -457,6 +522,8 @@ def verify_final_manifest(
             if (usage["max_rpc_calls"] != contract.compute.final.max_candidate_rpc_calls
                     or usage["wall_clock_limit_seconds"] > contract.compute.final.wall_clock_seconds):
                 raise FinalEvaluationError("final compute usage limits differ from task contract")
+            if not set(manifest_deliverables).issubset(set(contract.evaluators.deliverables)):
+                raise FinalEvaluationError("final manifest deliverables differ from task contract")
     if program_dir is not None:
         if _tree_digest(program_dir.expanduser().resolve()) != manifest["program_tree_sha256"]:
             raise FinalEvaluationError("final program digest mismatch")
@@ -1715,7 +1782,12 @@ def _run_final_evaluation_locked(
         if current_task_digest != scaffold_digest:
             raise FinalEvaluationError("task scaffold changed during final evaluation")
         declared_names = tuple(metric.name for metric in contract.metrics.final)
-        metrics, correct = _validate_metrics(results_dir, declared_names)
+        declared_deliverables = contract.evaluators.deliverables
+        metrics, correct = _validate_metrics(
+            results_dir, declared_names, deliverable_paths=declared_deliverables
+        )
+        prune_empty_deliverable_dirs(results_dir, declared_deliverables)
+        promoted_deliverables = promoted_deliverables_in_dir(results_dir, declared_deliverables)
         results_digest = _tree_digest(
             results_dir,
             max_bytes=MAX_FINAL_RESULT_BYTES,
@@ -1727,7 +1799,7 @@ def _run_final_evaluation_locked(
 
     retained_evidence = evidence_metadata(results_dir)
     retained_evidence.pop("path", None)
-    manifest = {
+    manifest: dict[str, Any] = {
         **invocation,
         "schema_version": 3,
         "status": "completed",
@@ -1746,6 +1818,8 @@ def _run_final_evaluation_locked(
             outcome="completed",
         ),
     }
+    if promoted_deliverables:
+        manifest["promoted_deliverables"] = list(promoted_deliverables)
     _write_exclusive_json(manifest_path, manifest)
     from src.investigation.safe_staging import remove_path
 

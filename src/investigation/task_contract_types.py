@@ -30,6 +30,7 @@ class Candidate:
 class Evaluators:
     search: str
     final: str
+    deliverables: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,11 @@ from src.investigation.files import evaluation_results_complete
 from src.investigation.pinned_files import absolute_path, read_regular_at
 from src.investigation.program_clone import _NONOVERRIDABLE_EXCLUDES
 from src.investigation.program_spec import entrypoint_relpath_from_spec
+from src.variants_pipeline.deliverables import (
+    deliverable_root_names,
+    load_task_deliverables,
+    normalize_deliverable_paths,
+)
 
 from .downstream_publication import publish_frozen_program_at, publish_selection_manifest_at
 from .safe_fs import (
@@ -48,6 +54,30 @@ def _json(path: Path) -> dict[str, Any]:
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _trusted_deliverables(
+    root: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """Resolve deliverable exclusions strictly from host-trusted task declarations."""
+    explicit = tuple(deliverable_paths)
+    if explicit:
+        return normalize_deliverable_paths(explicit)
+    if task_dir is not None:
+        return load_task_deliverables(task_dir)
+    run_task = root.parent / "task"
+    if not run_task.is_symlink() and run_task.is_dir():
+        return load_task_deliverables(run_task)
+    return ()
+
+
+def _code_excludes(deliverable_paths: Iterable[str] = ()) -> tuple[str, ...]:
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    extra = tuple(f"/{root}" for root in deliverable_root_names(normalized))
+    return _CODE_EXCLUDES + extra
 
 
 def _tree_digest(path: Path, *, excludes: tuple[str, ...] = ()) -> str:
@@ -164,7 +194,12 @@ def _baseline(root: Path, manifest: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
-def _new_selection(root: Path) -> dict[str, Any] | None:
+def _new_selection(
+    root: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> dict[str, Any] | None:
     from .config import completed_investigation_outcome
 
     if completed_investigation_outcome(root) != "completed_no_winner":
@@ -197,20 +232,44 @@ def _new_selection(root: Path) -> dict[str, Any] | None:
         for row in rows
     )
     source = Path(chosen["source_program_dir"])
-    return {
+    trusted = _trusted_deliverables(
+        root, task_dir=task_dir, deliverable_paths=deliverable_paths
+    )
+    selection: dict[str, Any] = {
         "schema_version": 1, "investigation_outcome": "completed_no_winner", **chosen,
         "correct": True,
         "program_dir": str(root.parent / "downstream/program"),
-        "program_tree_sha256": _tree_digest(source, excludes=_CODE_EXCLUDES),
+        "program_tree_sha256": _tree_digest(source, excludes=_code_excludes(trusted)),
         "baseline_score": _score(manifest.get("combined_score")),
         "baseline_program_dir": baseline["source_program_dir"] if baseline else None,
         "baseline_tree_sha256": baseline["source_tree_sha256"] if baseline else None,
         "attempt_counts": {"total": len(rows), "scored": scored, "unscored": len(rows) - scored},
         **binding,
     }
+    if trusted:
+        selection["excluded_deliverables"] = list(trusted)
+    return selection
 
 
-def _validate(root: Path, selection: dict[str, Any]) -> None:
+def _manifest_excluded_deliverables(selection: dict[str, Any]) -> tuple[str, ...]:
+    if "excluded_deliverables" not in selection:
+        return ()
+    raw = selection["excluded_deliverables"]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("malformed downstream selection excluded_deliverables")
+    normalized = normalize_deliverable_paths(raw, label="excluded_deliverables")
+    if list(normalized) != raw:
+        raise ValueError("malformed downstream selection excluded_deliverables")
+    return normalized
+
+
+def _validate(
+    root: Path,
+    selection: dict[str, Any],
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> None:
     from .config import completed_investigation_outcome
 
     if selection.get("schema_version") != 1 or selection.get("investigation_outcome") != (
@@ -222,6 +281,21 @@ def _validate(root: Path, selection: dict[str, Any]) -> None:
     for key, digest in _binding(root).items():
         if selection.get(key) != digest:
             raise ValueError(f"stale downstream selection: {key} mismatch")
+    manifest_excluded = _manifest_excluded_deliverables(selection)
+    run_task = root.parent / "task"
+    has_trusted_source = (
+        task_dir is not None
+        or bool(tuple(deliverable_paths))
+        or (not run_task.is_symlink() and run_task.is_dir())
+    )
+    if has_trusted_source:
+        expected_excluded = _trusted_deliverables(
+            root, task_dir=task_dir, deliverable_paths=deliverable_paths
+        )
+        if expected_excluded != manifest_excluded:
+            raise ValueError("stale downstream selection: excluded deliverables mismatch")
+    else:
+        expected_excluded = manifest_excluded
     source = _contained(root, selection.get("source_program_dir"))
     frozen = root.parent / "downstream/program"
     if selection.get("program_dir") != str(frozen):
@@ -230,7 +304,9 @@ def _validate(root: Path, selection: dict[str, Any]) -> None:
         raise ValueError("stale downstream selection: source evidence changed")
     if _tree_digest(frozen) != selection.get("program_tree_sha256"):
         raise ValueError("stale downstream selection: snapshot changed")
-    if _tree_digest(source, excludes=_CODE_EXCLUDES) != selection.get("program_tree_sha256"):
+    if _tree_digest(source, excludes=_code_excludes(expected_excluded)) != selection.get(
+        "program_tree_sha256"
+    ):
         raise ValueError("stale downstream selection: source program changed")
     if entrypoint_relpath_from_spec(frozen) != selection.get("entrypoint_path"):
         raise ValueError("stale downstream selection: entrypoint mismatch")
@@ -238,12 +314,17 @@ def _validate(root: Path, selection: dict[str, Any]) -> None:
         baseline = _contained(root, selection["baseline_program_dir"])
         if _tree_digest(baseline) != selection.get("baseline_tree_sha256"):
             raise ValueError("stale downstream selection: baseline changed")
-    expected = _new_selection(root)
+    expected = _new_selection(root, deliverable_paths=expected_excluded)
     if expected != selection:
         raise ValueError("stale downstream selection: recorded selection mismatch")
 
 
-def load_downstream_selection(investigation_dir: Path) -> dict[str, Any] | None:
+def load_downstream_selection(
+    investigation_dir: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> dict[str, Any] | None:
     """Read and verify a frozen selection; missing is distinct from invalid."""
     root = absolute_path(investigation_dir)
     try:
@@ -253,7 +334,7 @@ def load_downstream_selection(investigation_dir: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, UnsafeGluePathError) as exc:
         raise ValueError(f"invalid downstream selection manifest: {exc}") from exc
     try:
-        _validate(root, selection)
+        _validate(root, selection, task_dir=task_dir, deliverable_paths=deliverable_paths)
     except (OSError, ValueError, UnsafeGluePathError) as exc:
         raise ValueError(f"invalid or stale downstream selection: {exc}") from exc
     return selection
@@ -269,14 +350,23 @@ def _reject_existing_final(root: Path) -> None:
         pass
 
 
-def preview_downstream_selection(investigation_dir: Path) -> dict[str, Any] | None:
+def preview_downstream_selection(
+    investigation_dir: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> dict[str, Any] | None:
     """Resolve the proposed source without writing a snapshot or manifest."""
     root = absolute_path(investigation_dir)
-    existing = load_downstream_selection(root)
+    existing = load_downstream_selection(
+        root, task_dir=task_dir, deliverable_paths=deliverable_paths
+    )
     if existing is not None:
         return existing
     try:
-        selection = _new_selection(root)
+        selection = _new_selection(
+            root, task_dir=task_dir, deliverable_paths=deliverable_paths
+        )
         if selection is not None:
             _reject_existing_final(root)
         return selection
@@ -284,13 +374,22 @@ def preview_downstream_selection(investigation_dir: Path) -> dict[str, Any] | No
         raise ValueError(f"invalid downstream selection source: {exc}") from exc
 
 
-def prepare_downstream_selection(investigation_dir: Path) -> dict[str, Any] | None:
+def prepare_downstream_selection(
+    investigation_dir: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> dict[str, Any] | None:
     """Publish a frozen program once; never replace a previously studied selection."""
     root = absolute_path(investigation_dir)
-    existing = load_downstream_selection(root)
+    existing = load_downstream_selection(
+        root, task_dir=task_dir, deliverable_paths=deliverable_paths
+    )
     if existing is not None:
         return existing
-    selection = preview_downstream_selection(root)
+    selection = preview_downstream_selection(
+        root, task_dir=task_dir, deliverable_paths=deliverable_paths
+    )
     if selection is None:
         return None
     source = Path(selection["source_program_dir"])
@@ -299,12 +398,15 @@ def prepare_downstream_selection(investigation_dir: Path) -> dict[str, Any] | No
         with ensure_directory(destination, role="downstream snapshot parent") as destination_fd:
             with tempfile.TemporaryDirectory(prefix=".selection-", dir=destination) as temporary:
                 staging = Path(temporary)
+                source_excludes = _code_excludes(
+                    _manifest_excluded_deliverables(selection)
+                )
                 with open_directory(source, role="downstream program") as source_fd:
                     with open_directory(staging, role="downstream staging") as staging_fd:
                         copy_task_tree_at(source_fd, staging_fd, relative_dir=Path(),
-                                          ignore_patterns=_CODE_EXCLUDES)
+                                          ignore_patterns=source_excludes)
                         verify_copied_task_tree(source_fd, staging_fd,
-                                                ignore_patterns=_CODE_EXCLUDES)
+                                                ignore_patterns=source_excludes)
                 if _tree_digest(staging) != selection["program_tree_sha256"]:
                     raise ValueError("downstream program changed while freezing")
                 binding = _binding(root)
@@ -313,18 +415,27 @@ def prepare_downstream_selection(investigation_dir: Path) -> dict[str, Any] | No
                 if _tree_digest(source) != selection["source_tree_sha256"]:
                     raise ValueError("source evidence changed while freezing downstream program")
                 publish_frozen_program_at(destination_fd, staging.name)
-        _validate(root, selection)
+        _validate(root, selection, task_dir=task_dir, deliverable_paths=deliverable_paths)
         with open_directory(root.parent, role="pipeline run envelope") as run_fd:
             publish_selection_manifest_at(run_fd, _MANIFEST, json.dumps(selection, sort_keys=True,
                                           indent=2).encode() + b"\n")
-        return load_downstream_selection(root)
+        return load_downstream_selection(
+            root, task_dir=task_dir, deliverable_paths=deliverable_paths
+        )
     except (OSError, UnsafeGluePathError) as exc:
         raise ValueError(f"could not freeze downstream program: {exc}") from exc
 
 
-def resolve_downstream_program(investigation_dir: Path) -> tuple[Path, Path] | None:
+def resolve_downstream_program(
+    investigation_dir: Path,
+    *,
+    task_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> tuple[Path, Path] | None:
     """Resolve only an already frozen, verified downstream selection."""
-    selection = load_downstream_selection(investigation_dir)
+    selection = load_downstream_selection(
+        investigation_dir, task_dir=task_dir, deliverable_paths=deliverable_paths
+    )
     if selection is None:
         return None
     root = Path(selection["program_dir"])

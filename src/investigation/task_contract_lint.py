@@ -7,6 +7,11 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from src.variants_pipeline.deliverables import (
+    TASK_DELIVERABLES_FILENAME,
+    normalize_deliverable_paths,
+)
+
 from .task_contract import MAX_TASK_CONTRACT_BYTES, TaskContractError, safe_contract_relative_path
 from .task_contract_types import DEFAULT_MAX_CANDIDATE_RPC_CALLS, HARD_MAX_CANDIDATE_RPC_CALLS
 
@@ -281,14 +286,34 @@ def task_contract_preflight_findings(
             for index, metric in enumerate(_items(findings, metrics.get(plane), label)):
                 _object_fields(findings, metric, f"{label}[{index}]", _METRIC_FIELDS)
 
-    evaluators = _object_fields(
-        findings, contract.get("evaluators"), "evaluators", {"search", "final"}
+    evaluators = _object_fields_with_optional(
+        findings,
+        contract.get("evaluators"),
+        "evaluators",
+        {"search", "final"},
+        {"deliverables"},
     )
     if evaluators is not None:
         if _text(evaluators.get("search")) != "evaluate.py":
             findings.add("evaluators.search must be evaluate.py")
         if _text(evaluators.get("final")) != "evaluate_final.py":
             findings.add("evaluators.final must be evaluate_final.py")
+        if "deliverables" in evaluators:
+            raw_deliverables = evaluators["deliverables"]
+            if not isinstance(raw_deliverables, list):
+                findings.add("evaluators.deliverables must be an array")
+            else:
+                try:
+                    normalize_deliverable_paths(
+                        raw_deliverables, label="evaluators.deliverables"
+                    )
+                except ValueError as exc:
+                    findings.add(str(exc))
+    deliverables_manifest = contract_path.parent / TASK_DELIVERABLES_FILENAME
+    if deliverables_manifest.exists() or deliverables_manifest.is_symlink():
+        findings.add(
+            f"contracted tasks must declare deliverables in task_contract.json, not {TASK_DELIVERABLES_FILENAME}"
+        )
     resources = _object_fields(
         findings,
         contract.get("resources"),

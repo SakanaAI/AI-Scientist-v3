@@ -19,6 +19,14 @@ from src.investigation.evaluation_evidence import (
 )
 
 from .constants import ANALYSIS_CSV_SCHEMAS
+from .deliverables import (
+    MAX_DELIVERABLE_PATH_LENGTH,
+    copy_optional_regular_file,
+    deliverable_parent_dirs,
+    normalize_deliverable_paths,
+    read_optional_regular_file,
+    write_exclusive_file,
+)
 
 MAX_SANDBOX_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_SANDBOX_ENTRIES = 20_000
@@ -45,6 +53,27 @@ PROMOTABLE_RESULT_FILES = frozenset(
 PROMOTABLE_RESULT_PATHS = (
     PROMOTABLE_RESULT_FILES | {"analysis"} | {f"analysis/{name}" for name in ANALYSIS_CSV_SCHEMAS}
 )
+_FIXED_PROMOTABLE_FILES = PROMOTABLE_RESULT_FILES | {
+    f"analysis/{name}" for name in ANALYSIS_CSV_SCHEMAS
+}
+
+
+def promotable_file_paths(deliverable_paths: Iterable[str] = ()) -> frozenset[str]:
+    """Return all promotable regular-file relative paths including declared deliverables."""
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    return _FIXED_PROMOTABLE_FILES | set(normalized)
+
+
+def promotable_dir_paths(deliverable_paths: Iterable[str] = ()) -> frozenset[str]:
+    """Return all promotable directory relative paths including deliverable ancestors."""
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    return frozenset({"analysis"}) | deliverable_parent_dirs(normalized)
+
+
+def _max_protocol_bytes(deliverables: tuple[str, ...]) -> int:
+    if not deliverables:
+        return MAX_SANDBOX_OUTPUT_BYTES + 4096
+    return MAX_SANDBOX_OUTPUT_BYTES + 4096 + len(deliverables) * (10 + MAX_DELIVERABLE_PATH_LENGTH)
 
 
 def canonicalize_results(
@@ -87,16 +116,26 @@ def validate_promotable_results(
     results_dir: Path,
     environment: Mapping[str, str],
     program_name: str,
+    *,
+    deliverable_paths: Iterable[str] = (),
 ) -> None:
     """Validate the exact host-visible output contract and its contents."""
     _validate_bounded_tree(results_dir)
     load_evaluation_evidence(results_dir)
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    allowed_files = promotable_file_paths(normalized)
+    allowed_dirs = promotable_dir_paths(normalized)
     paths = list(results_dir.rglob("*"))
     unexpected: list[str] = []
     for path in paths:
         relative = path.relative_to(results_dir).as_posix()
-        expected_type = path.is_dir() if relative == "analysis" else path.is_file()
-        if relative not in PROMOTABLE_RESULT_PATHS or not expected_type:
+        if relative in allowed_dirs:
+            expected_type = not path.is_symlink() and path.is_dir()
+        elif relative in allowed_files:
+            expected_type = not path.is_symlink() and path.is_file()
+        else:
+            expected_type = False
+        if not expected_type:
             unexpected.append(relative)
     if unexpected:
         raise RuntimeError(f"sandbox produced unexpected output: {', '.join(sorted(unexpected))}")
@@ -164,81 +203,120 @@ def validate_promotable_results(
         _finite_float(row["value"])
 
 
-def copy_promotable_results(source: Path, destination: Path) -> None:
-    """Copy only the fixed promotion allowlist to an empty directory."""
+def copy_promotable_results(
+    source: Path,
+    destination: Path,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> None:
+    """Copy only the fixed promotion allowlist and declared deliverables to an empty directory."""
     if any(destination.iterdir()):
         raise RuntimeError("promotion directory must be empty")
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    remaining_bytes = MAX_SANDBOX_OUTPUT_BYTES
     for name in sorted(PROMOTABLE_RESULT_FILES):
-        path = source / name
-        if path.is_file() and not path.is_symlink():
-            shutil.copy2(path, destination / name)
-    shutil.copytree(source / "analysis", destination / "analysis")
+        copied = copy_optional_regular_file(source, destination, name, max_bytes=remaining_bytes)
+        if copied is not None:
+            remaining_bytes -= copied
+    analysis_source = source / "analysis"
+    if analysis_source.is_symlink() or not analysis_source.is_dir():
+        raise RuntimeError("sandbox produced unexpected output: analysis")
+    (destination / "analysis").mkdir(mode=0o755)
+    for child in sorted(analysis_source.iterdir(), key=lambda item: item.name):
+        relative = f"analysis/{child.name}"
+        copied = copy_optional_regular_file(source, destination, relative, max_bytes=remaining_bytes)
+        if copied is not None:
+            remaining_bytes -= copied
+    for relative in normalized:
+        copied = copy_optional_regular_file(
+            source, destination, relative, max_bytes=remaining_bytes
+        )
+        if copied is not None:
+            remaining_bytes -= copied
 
 
-def build_promotable_frame(source: Path) -> bytes:
+def build_promotable_frame(
+    source: Path,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> bytes:
     """Build an uncompressed, fixed-path promotion frame."""
-    files = [
-        (relative, source / relative)
-        for relative in sorted(PROMOTABLE_RESULT_PATHS)
-        if (source / relative).is_file() and not (source / relative).is_symlink()
-    ]
-    output = bytearray(_PROTOCOL_MAGIC)
-    output.extend(struct.pack("!H", len(files)))
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    allowed_files = sorted(promotable_file_paths(normalized))
+    entries: list[tuple[str, bytes]] = []
     total_bytes = 0
-    for relative, path in files:
-        name = relative.encode("ascii")
-        content = path.read_bytes()
+    for relative in allowed_files:
+        content = read_optional_regular_file(
+            source, relative, max_bytes=MAX_SANDBOX_OUTPUT_BYTES - total_bytes
+        )
+        if content is None:
+            continue
         total_bytes += len(content)
         if total_bytes > MAX_SANDBOX_OUTPUT_BYTES:
             raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
+        entries.append((relative, content))
+    output = bytearray(_PROTOCOL_MAGIC)
+    output.extend(struct.pack("!H", len(entries)))
+    for relative, content in entries:
+        name = relative.encode("ascii")
         output.extend(struct.pack("!H", len(name)))
         output.extend(name)
         output.extend(struct.pack("!Q", len(content)))
         output.extend(content)
-    if len(output) > _MAX_PROTOCOL_BYTES:
+    if len(output) > _max_protocol_bytes(normalized):
         raise RuntimeError("sandbox promotion frame exceeds its limit")
     return bytes(output)
 
 
-def extract_promotable_frame(payload: bytes, destination: Path) -> None:
+def extract_promotable_frame(
+    payload: bytes,
+    destination: Path,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> None:
     """Decode one exact bounded frame without archive metadata or compression."""
-    if len(payload) > _MAX_PROTOCOL_BYTES or not payload.startswith(_PROTOCOL_MAGIC):
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    allowed_files = promotable_file_paths(normalized)
+    if len(payload) > _max_protocol_bytes(normalized) or not payload.startswith(_PROTOCOL_MAGIC):
         raise RuntimeError("sandbox produced an invalid promotion frame")
+    payload_view = memoryview(payload)
     cursor = len(_PROTOCOL_MAGIC)
-    file_count, cursor = _read_frame_integer(payload, cursor, "!H")
-    if file_count > len(PROMOTABLE_RESULT_PATHS):
+    file_count, cursor = _read_frame_integer(payload_view, cursor, "!H")
+    if file_count > len(allowed_files):
         raise RuntimeError("sandbox produced an invalid promotion frame")
     total_bytes = 0
     seen: set[str] = set()
+    entries: list[tuple[str, memoryview]] = []
     for _ in range(file_count):
-        name_length, cursor = _read_frame_integer(payload, cursor, "!H")
-        name_bytes, cursor = _read_frame_bytes(payload, cursor, name_length)
+        name_length, cursor = _read_frame_integer(payload_view, cursor, "!H")
+        name_view, cursor = _read_frame_view(payload_view, cursor, name_length)
         try:
-            name = name_bytes.decode("ascii")
+            name = bytes(name_view).decode("ascii")
         except UnicodeDecodeError as exc:
             raise RuntimeError("sandbox produced an invalid promotion frame") from exc
-        content_length, cursor = _read_frame_integer(payload, cursor, "!Q")
-        content, cursor = _read_frame_bytes(payload, cursor, content_length)
-        if name not in PROMOTABLE_RESULT_PATHS or name in seen:
+        content_length, cursor = _read_frame_integer(payload_view, cursor, "!Q")
+        content_view, cursor = _read_frame_view(payload_view, cursor, content_length)
+        if name not in allowed_files or name in seen:
             raise RuntimeError("sandbox produced an invalid promotion frame")
         seen.add(name)
         total_bytes += content_length
         if total_bytes > MAX_SANDBOX_OUTPUT_BYTES:
             raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
-        destination_path = destination / name
-        destination_path.parent.mkdir(parents=True, exist_ok=True)
-        destination_path.write_bytes(content)
+        entries.append((name, content_view))
     if cursor != len(payload):
         raise RuntimeError("sandbox produced an invalid promotion frame")
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, content_view in entries:
+        write_exclusive_file(destination, name, content_view)
 
 
-def _read_frame_integer(payload: bytes, cursor: int, format_: str) -> tuple[int, int]:
+def _read_frame_integer(payload: memoryview, cursor: int, format_: str) -> tuple[int, int]:
     size = struct.calcsize(format_)
-    raw, cursor = _read_frame_bytes(payload, cursor, size)
+    raw, cursor = _read_frame_view(payload, cursor, size)
     return int(struct.unpack(format_, raw)[0]), cursor
 
 
-def _read_frame_bytes(payload: bytes, cursor: int, length: int) -> tuple[bytes, int]:
+def _read_frame_view(payload: memoryview, cursor: int, length: int) -> tuple[memoryview, int]:
     end = cursor + length
     if end > len(payload):
         raise RuntimeError("sandbox produced an invalid promotion frame")
