@@ -37,6 +37,7 @@ RESERVED_DELIVERABLE_ROOTS = frozenset(
         "harness_evaluate_stderr.log",
         "evaluation_manifest.json",
         "evaluation_failure.json",
+        "qualification.json",
         "stdout.log",
         "stderr.log",
         "analysis",
@@ -110,14 +111,58 @@ def deliverable_root_names(deliverable_paths: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted({relative.split("/", 1)[0] for relative in deliverable_paths}))
 
 
-def read_optional_regular_file(root: Path, relative: str, *, max_bytes: int) -> bytes | None:
-    """Descriptor-safely read an optional regular file under root without following symlinks.
+def reject_overlapping_task_and_bundle(task_source_dir: Path, task_bundle_dir: Path) -> None:
+    """Reject task_source_dir overlapping agent-writable task_bundle_dir."""
+    resolved_task = task_source_dir.resolve()
+    resolved_bundle = task_bundle_dir.resolve()
+    if (
+        resolved_task == resolved_bundle
+        or resolved_task.is_relative_to(resolved_bundle)
+        or resolved_bundle.is_relative_to(resolved_task)
+    ):
+        raise ValueError("task_source_dir must not overlap task_bundle_dir")
 
-    Returns ``None`` when the leaf or any intermediate directory does not exist.
-    Raises ``RuntimeError`` when any component is a symlink, a non-directory ancestor,
-    a non-regular leaf, or when the file exceeds ``max_bytes``.
-    """
-    parts = relative.split("/")
+
+def prune_empty_deliverable_dirs(
+    results_dir: Path, deliverable_paths: Iterable[str]
+) -> None:
+    """Remove empty optional deliverable ancestor directories deepest-first."""
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    for relative in sorted(
+        deliverable_parent_dirs(normalized),
+        key=lambda item: item.count("/"),
+        reverse=True,
+    ):
+        directory = results_dir / relative
+        if directory.is_dir() and not directory.is_symlink():
+            try:
+                directory.rmdir()
+            except OSError as exc:
+                if exc.errno not in {errno.ENOTEMPTY, errno.ENOENT}:
+                    raise
+
+
+def _validate_internal_relative_path(relative: str) -> tuple[str, ...]:
+    """Validate an internal relative POSIX file path before descriptor traversal."""
+    if (
+        not isinstance(relative, str)
+        or not relative
+        or not relative.isascii()
+        or "\\" in relative
+        or relative.startswith("/")
+        or relative.endswith("/")
+        or "//" in relative
+    ):
+        raise ValueError(f"unsafe relative file path: {relative!r}")
+    parts = tuple(relative.split("/"))
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"unsafe relative file path: {relative!r}")
+    return parts
+
+
+def _open_optional_regular_fd(root: Path, relative: str) -> int | None:
+    """Open an optional regular file under root without following any symlinks."""
+    parts = _validate_internal_relative_path(relative)
     current_fd = os.open(root, _DIR_OPEN_FLAGS)
     try:
         for part in parts[:-1]:
@@ -147,7 +192,46 @@ def read_optional_regular_file(root: Path, relative: str, *, max_bytes: int) -> 
             raise
     finally:
         os.close(current_fd)
+    return leaf_fd
 
+
+def _open_exclusive_dest_fd(destination_root: Path, relative: str) -> tuple[int, str, int]:
+    """Create parent dirs under destination_root and open a new file with O_EXCL | O_NOFOLLOW."""
+    parts = _validate_internal_relative_path(relative)
+    current_fd = os.open(destination_root, _DIR_OPEN_FLAGS)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=current_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+        descriptor = os.open(
+            parts[-1],
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o644,
+            dir_fd=current_fd,
+        )
+    except BaseException:
+        os.close(current_fd)
+        raise
+    return current_fd, parts[-1], descriptor
+
+
+def read_optional_regular_file(root: Path, relative: str, *, max_bytes: int) -> bytes | None:
+    """Descriptor-safely read an optional regular file under root without following symlinks.
+
+    Returns ``None`` when the leaf or any intermediate directory does not exist.
+    Raises ``RuntimeError`` when any component is a symlink, a non-directory ancestor,
+    a non-regular leaf, or when the file exceeds ``max_bytes``.
+    """
+    if max_bytes < 0:
+        raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
+    leaf_fd = _open_optional_regular_fd(root, relative)
+    if leaf_fd is None:
+        return None
     try:
         metadata = os.fstat(leaf_fd)
         if stat.S_ISDIR(metadata.st_mode):
@@ -168,34 +252,26 @@ def read_optional_regular_file(root: Path, relative: str, *, max_bytes: int) -> 
         os.close(leaf_fd)
 
 
-def write_exclusive_file(destination_root: Path, relative: str, payload: bytes) -> None:
+def write_exclusive_file(
+    destination_root: Path, relative: str, payload: bytes | memoryview
+) -> None:
     """Descriptor-safely create a new regular file under destination_root without symlinks."""
-    parts = relative.split("/")
-    current_fd = os.open(destination_root, _DIR_OPEN_FLAGS)
-    try:
-        for part in parts[:-1]:
-            try:
-                os.mkdir(part, 0o755, dir_fd=current_fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=current_fd)
-            os.close(current_fd)
-            current_fd = next_fd
-        descriptor = os.open(
-            parts[-1],
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-            0o644,
-            dir_fd=current_fd,
-        )
-    finally:
-        os.close(current_fd)
+    parent_fd, leaf_name, descriptor = _open_exclusive_dest_fd(destination_root, relative)
     try:
         view = memoryview(payload)
         while view:
             written = os.write(descriptor, view)
             view = view[written:]
-    finally:
+    except BaseException:
         os.close(descriptor)
+        try:
+            os.unlink(leaf_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        os.close(parent_fd)
+        raise
+    os.close(descriptor)
+    os.close(parent_fd)
 
 
 def copy_optional_regular_file(
@@ -204,13 +280,48 @@ def copy_optional_regular_file(
     relative: str,
     *,
     max_bytes: int,
-) -> bool:
-    """Copy an optional regular file from source_root to destination_root without symlinks."""
-    payload = read_optional_regular_file(source_root, relative, max_bytes=max_bytes)
-    if payload is None:
-        return False
-    write_exclusive_file(destination_root, relative, payload)
-    return True
+) -> int | None:
+    """Stream an optional regular file from source_root to destination_root without symlinks.
+
+    Returns the number of bytes copied, or ``None`` if the file does not exist.
+    """
+    if max_bytes < 0:
+        raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
+    source_fd = _open_optional_regular_fd(source_root, relative)
+    if source_fd is None:
+        return None
+    try:
+        metadata = os.fstat(source_fd)
+        if stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError(f"sandbox produced unexpected output: {relative}")
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RuntimeError(f"sandbox produced unsafe output: {relative}")
+        if metadata.st_size > max_bytes:
+            raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
+        parent_fd, leaf_name, dest_fd = _open_exclusive_dest_fd(destination_root, relative)
+        total = 0
+        try:
+            while chunk := os.read(source_fd, min(1024 * 1024, max_bytes + 1 - total)):
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dest_fd, view)
+                    view = view[written:]
+        except BaseException:
+            os.close(dest_fd)
+            try:
+                os.unlink(leaf_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            os.close(parent_fd)
+            raise
+        os.close(dest_fd)
+        os.close(parent_fd)
+        return total
+    finally:
+        os.close(source_fd)
 
 
 def promoted_deliverables_in_dir(

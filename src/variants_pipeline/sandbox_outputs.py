@@ -213,15 +213,26 @@ def copy_promotable_results(
     if any(destination.iterdir()):
         raise RuntimeError("promotion directory must be empty")
     normalized = normalize_deliverable_paths(deliverable_paths)
+    remaining_bytes = MAX_SANDBOX_OUTPUT_BYTES
     for name in sorted(PROMOTABLE_RESULT_FILES):
-        path = source / name
-        if path.is_file() and not path.is_symlink():
-            shutil.copy2(path, destination / name)
-    shutil.copytree(source / "analysis", destination / "analysis")
+        copied = copy_optional_regular_file(source, destination, name, max_bytes=remaining_bytes)
+        if copied is not None:
+            remaining_bytes -= copied
+    analysis_source = source / "analysis"
+    if analysis_source.is_symlink() or not analysis_source.is_dir():
+        raise RuntimeError("sandbox produced unexpected output: analysis")
+    (destination / "analysis").mkdir(mode=0o755)
+    for child in sorted(analysis_source.iterdir(), key=lambda item: item.name):
+        relative = f"analysis/{child.name}"
+        copied = copy_optional_regular_file(source, destination, relative, max_bytes=remaining_bytes)
+        if copied is not None:
+            remaining_bytes -= copied
     for relative in normalized:
-        copy_optional_regular_file(
-            source, destination, relative, max_bytes=MAX_SANDBOX_OUTPUT_BYTES
+        copied = copy_optional_regular_file(
+            source, destination, relative, max_bytes=remaining_bytes
         )
+        if copied is not None:
+            remaining_bytes -= copied
 
 
 def build_promotable_frame(
@@ -235,7 +246,9 @@ def build_promotable_frame(
     entries: list[tuple[str, bytes]] = []
     total_bytes = 0
     for relative in allowed_files:
-        content = read_optional_regular_file(source, relative, max_bytes=MAX_SANDBOX_OUTPUT_BYTES)
+        content = read_optional_regular_file(
+            source, relative, max_bytes=MAX_SANDBOX_OUTPUT_BYTES - total_bytes
+        )
         if content is None:
             continue
         total_bytes += len(content)
@@ -266,43 +279,44 @@ def extract_promotable_frame(
     allowed_files = promotable_file_paths(normalized)
     if len(payload) > _max_protocol_bytes(normalized) or not payload.startswith(_PROTOCOL_MAGIC):
         raise RuntimeError("sandbox produced an invalid promotion frame")
+    payload_view = memoryview(payload)
     cursor = len(_PROTOCOL_MAGIC)
-    file_count, cursor = _read_frame_integer(payload, cursor, "!H")
+    file_count, cursor = _read_frame_integer(payload_view, cursor, "!H")
     if file_count > len(allowed_files):
         raise RuntimeError("sandbox produced an invalid promotion frame")
     total_bytes = 0
     seen: set[str] = set()
-    entries: list[tuple[str, bytes]] = []
+    entries: list[tuple[str, memoryview]] = []
     for _ in range(file_count):
-        name_length, cursor = _read_frame_integer(payload, cursor, "!H")
-        name_bytes, cursor = _read_frame_bytes(payload, cursor, name_length)
+        name_length, cursor = _read_frame_integer(payload_view, cursor, "!H")
+        name_view, cursor = _read_frame_view(payload_view, cursor, name_length)
         try:
-            name = name_bytes.decode("ascii")
+            name = bytes(name_view).decode("ascii")
         except UnicodeDecodeError as exc:
             raise RuntimeError("sandbox produced an invalid promotion frame") from exc
-        content_length, cursor = _read_frame_integer(payload, cursor, "!Q")
-        content, cursor = _read_frame_bytes(payload, cursor, content_length)
+        content_length, cursor = _read_frame_integer(payload_view, cursor, "!Q")
+        content_view, cursor = _read_frame_view(payload_view, cursor, content_length)
         if name not in allowed_files or name in seen:
             raise RuntimeError("sandbox produced an invalid promotion frame")
         seen.add(name)
         total_bytes += content_length
         if total_bytes > MAX_SANDBOX_OUTPUT_BYTES:
             raise RuntimeError("sandbox output exceeds the 64 MiB promotion limit")
-        entries.append((name, content))
+        entries.append((name, content_view))
     if cursor != len(payload):
         raise RuntimeError("sandbox produced an invalid promotion frame")
     destination.mkdir(parents=True, exist_ok=True)
-    for name, content in entries:
-        write_exclusive_file(destination, name, content)
+    for name, content_view in entries:
+        write_exclusive_file(destination, name, content_view)
 
 
-def _read_frame_integer(payload: bytes, cursor: int, format_: str) -> tuple[int, int]:
+def _read_frame_integer(payload: memoryview, cursor: int, format_: str) -> tuple[int, int]:
     size = struct.calcsize(format_)
-    raw, cursor = _read_frame_bytes(payload, cursor, size)
+    raw, cursor = _read_frame_view(payload, cursor, size)
     return int(struct.unpack(format_, raw)[0]), cursor
 
 
-def _read_frame_bytes(payload: bytes, cursor: int, length: int) -> tuple[bytes, int]:
+def _read_frame_view(payload: memoryview, cursor: int, length: int) -> tuple[memoryview, int]:
     end = cursor + length
     if end > len(payload):
         raise RuntimeError("sandbox produced an invalid promotion frame")
