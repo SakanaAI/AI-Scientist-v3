@@ -184,15 +184,138 @@ def test_seed_auth_into_home_preserves_refreshed_oauth_credentials_and_updates_w
     assert not claude_dst.is_symlink()
     assert victim.read_text(encoding="utf-8") == '{"untouched":true}\n'
 
-    # repeated directory seeding does not nest opencode/opencode
+    # repeated directory seeding does not nest opencode/opencode and handles read-only + symlinked children
     opencode_src = auth_root / ".config/opencode"
     opencode_src.mkdir(parents=True)
     (opencode_src / "config.json").write_text('{"ok":true}\n', encoding="utf-8")
+    (opencode_src / "config.json").chmod(0o644)
     opencode_home = tmp_path / "opencode-home"
     _ok(f"seed_auth_into_home opencode {q(str(auth_root))} {q(str(opencode_home))}\n")
+    opencode_cfg = opencode_home / ".config/opencode/config.json"
+    assert opencode_cfg.stat().st_mode & 0o777 == 0o600
+    assert (opencode_home / ".config/opencode").stat().st_mode & 0o777 == 0o700
+    opencode_cfg.chmod(0o400)
+    child_victim = tmp_path / "child-victim.json"
+    child_victim.write_text("untouched-child\n", encoding="utf-8")
+    (opencode_home / ".config/opencode/evil.json").symlink_to(child_victim)
     _ok(f"seed_auth_into_home opencode {q(str(auth_root))} {q(str(opencode_home))}\n")
-    assert (opencode_home / ".config/opencode/config.json").is_file()
+    assert opencode_cfg.is_file()
     assert not (opencode_home / ".config/opencode/opencode").exists()
+    assert not (opencode_home / ".config/opencode/evil.json").exists()
+    assert child_victim.read_text(encoding="utf-8") == "untouched-child\n"
+
+    # symlinked intermediate ancestor dirs (.claude, .config), FIFO, and dir at leaf are safely evicted
+    escape_dir = tmp_path / "escape-target"
+    escape_dir.mkdir()
+    (escape_dir / ".credentials.json").write_text("host-secret\n", encoding="utf-8")
+    attack_home = tmp_path / "attack-home"
+    attack_home.mkdir()
+    (attack_home / ".claude").symlink_to(escape_dir, target_is_directory=True)
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(attack_home))}\n")
+    assert not (attack_home / ".claude").is_symlink()
+    assert (attack_home / ".claude").stat().st_mode & 0o777 == 0o700
+    assert (attack_home / ".claude/.credentials.json").stat().st_mode & 0o777 == 0o600
+    assert (escape_dir / ".credentials.json").read_text(encoding="utf-8") == "host-secret\n"
+
+    (attack_home / ".config").symlink_to(escape_dir, target_is_directory=True)
+    _ok(f"seed_auth_into_home opencode {q(str(auth_root))} {q(str(attack_home))}\n")
+    assert not (attack_home / ".config").is_symlink()
+    assert not (escape_dir / "opencode").exists()
+
+    # FIFO and directory at leaf credential path are evicted without hanging
+    fifo_home = tmp_path / "fifo-home"
+    (fifo_home / ".claude").mkdir(parents=True)
+    os.mkfifo(fifo_home / ".claude/.credentials.json")
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(fifo_home))}\n")
+    assert (fifo_home / ".claude/.credentials.json").is_file()
+
+    dir_home = tmp_path / "dir-home"
+    (dir_home / ".claude/.credentials.json").mkdir(parents=True)
+    (dir_home / ".claude/.credentials.json/nested").write_text("x", encoding="utf-8")
+    _ok(f"seed_auth_into_home claude {q(str(auth_root))} {q(str(dir_home))}\n")
+    assert (dir_home / ".claude/.credentials.json").is_file()
+
+    # codex and pi OAuth credentials are preserved; 0400 dst replaced when host newer; config.toml always refreshed
+    for agent, rel in (("codex", ".codex/auth.json"), ("pi", ".pi/agent/auth.json")):
+        agent_auth = tmp_path / f"{agent}-auth-root"
+        src = agent_auth / rel
+        src.parent.mkdir(parents=True)
+        src.write_text('{"token":"initial"}\n', encoding="utf-8")
+        os.utime(src, (1_700_000_000, 1_700_000_000))
+        if agent == "codex":
+            cfg = agent_auth / ".codex/config.toml"
+            cfg.write_text('model = "host-v1"\n', encoding="utf-8")
+            os.utime(cfg, (1_700_000_000, 1_700_000_000))
+        agent_home = tmp_path / f"{agent}-home"
+        _ok(f"seed_auth_into_home {agent} {q(str(agent_auth))} {q(str(agent_home))}\n")
+        dst = agent_home / rel
+        dst.write_text('{"token":"rotated"}\n', encoding="utf-8")
+        os.utime(dst, (1_700_000_100, 1_700_000_100))
+        dst.chmod(0o400)
+        if agent == "codex":
+            cfg_dst = agent_home / ".codex/config.toml"
+            cfg_dst.write_text('model = "container-mutated"\n', encoding="utf-8")
+            os.utime(cfg_dst, (1_700_000_100, 1_700_000_100))
+        _ok(f"seed_auth_into_home {agent} {q(str(agent_auth))} {q(str(agent_home))}\n")
+        assert json.loads(dst.read_text(encoding="utf-8"))["token"] == "rotated", agent
+        if agent == "codex":
+            assert (agent_home / ".codex/config.toml").read_text(encoding="utf-8") == 'model = "host-v1"\n'
+        # host re-auth replaces 0400 container copy
+        src.write_text('{"token":"host-refreshed"}\n', encoding="utf-8")
+        os.utime(src, (1_700_000_200, 1_700_000_200))
+        _ok(f"seed_auth_into_home {agent} {q(str(agent_auth))} {q(str(agent_home))}\n")
+        assert json.loads(dst.read_text(encoding="utf-8"))["token"] == "host-refreshed", agent
+        assert dst.stat().st_mode & 0o777 == 0o600, agent
+
+
+def test_variant_agent_preserves_refreshed_oauth_credentials_in_session_home(tmp_path: Path) -> None:
+    auth_root = tmp_path / "auth"
+    claude_src = auth_root / ".claude/.credentials.json"
+    claude_src.parent.mkdir(parents=True)
+    claude_src.write_text('{"claudeAiOauth":{"refreshToken":"initial"}}\n', encoding="utf-8")
+    os.utime(claude_src, (1_700_000_000, 1_700_000_000))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    rubrics = tmp_path / "rubrics.json"
+    rubrics.write_text("[]\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for executable in ("docker", "headless"):
+        path = fake_bin / executable
+        path.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+    session_homes = tmp_path / "session-homes"
+    environment = os.environ | {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "WRAPPER_PYTHON": sys.executable,
+        "HEADLESS_BIN": str(fake_bin / "headless"),
+        "AGENT_CONTAINER_SESSION_NAME": "variant-claude-oauth",
+        "AGENT_VARIANT_SESSION_HOME_ROOT": str(session_homes),
+    }
+    cmd = [
+        "bash", str(VARIANT_AGENT),
+        "--agent", "claude",
+        "--work-dir", str(work_dir),
+        "--prompt", "smoke",
+        "--rubrics-file", str(rubrics),
+        "--containerize",
+        "--container-auth-root", str(auth_root),
+    ]
+
+    first = subprocess.run(cmd, cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=20)
+    assert first.returncode == 0, first.stdout + first.stderr
+    [home] = list(session_homes.iterdir())
+    cred_path = home / ".claude/.credentials.json"
+    assert json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "initial"
+    assert cred_path.stat().st_mode & 0o777 == 0o600
+
+    # simulate in-container OAuth refresh
+    cred_path.write_text('{"claudeAiOauth":{"refreshToken":"rotated-in-variant"}}\n', encoding="utf-8")
+    os.utime(cred_path, (1_700_000_100, 1_700_000_100))
+
+    second = subprocess.run(cmd, cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=20)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "rotated-in-variant"
 
 
 def test_subscription_seed_bridges_codex_auth_and_pi_home_receives_versioned_catalog(tmp_path: Path) -> None:

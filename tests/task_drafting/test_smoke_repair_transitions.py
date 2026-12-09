@@ -565,9 +565,18 @@ agent_env_key_is_denied() { [ "$1" = DENIED ]; }
 
 _AUTH_SETUP_FAULTS = {
     "mkdir_home": 'mkdir() { if [ "$2" = home ]; then return 9; fi; command mkdir "$@"; }',
-    "mkdir_parent": 'mkdir() { if [ "$2" = home/.codex ]; then return 9; fi; command mkdir "$@"; }',
-    "copy_file": 'cp() { if [ "$1" != -R ]; then return 9; fi; command cp "$@"; }',
-    "copy_dir": 'cp() { if [ "$1" = -R ]; then return 9; fi; command cp "$@"; }',
+    "copy_file": (
+        'fixture_python() { if [ "$2" = seed-auth-file ]; then return 9; fi; "$REAL_PYTHON" "$@"; }\n'
+        'REAL_PYTHON="$PYTHON_BIN"; PYTHON_BIN=fixture_python'
+    ),
+    "copy_dir": (
+        'fixture_python() { if [ "$2" = seed-auth-tree ]; then return 9; fi; "$REAL_PYTHON" "$@"; }\n'
+        'REAL_PYTHON="$PYTHON_BIN"; PYTHON_BIN=fixture_python'
+    ),
+    "config_dir": (
+        'fixture_python() { if [ "$2" = ensure-directory ]; then return 9; fi; "$REAL_PYTHON" "$@"; }\n'
+        'REAL_PYTHON="$PYTHON_BIN"; PYTHON_BIN=fixture_python'
+    ),
     "managed": 'seed_managed_agent_files() { return 9; }',
     "paths": 'seed_paths_for_agent() { return 9; }',
     "config": 'agent_config_rel_dir() { return 9; }',

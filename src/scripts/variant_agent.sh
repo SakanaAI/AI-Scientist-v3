@@ -424,11 +424,16 @@ PY
     fi
     seed_source="$CONTAINER_AUTH_ROOT/$seed_path"
     if [ -f "$seed_source" ]; then
-      safe_stage copy-file "$CONTAINER_HOME_DIR" "$seed_path" "$seed_source" \
-        --allow-source-symlinks
+      seed_policy="replace"
+      case "$AGENT:$seed_path" in
+        claude:.claude/.credentials.json|claude:.claude/auth.json|codex:.codex/auth.json|pi:.pi/agent/auth.json)
+          seed_policy="preserve_newer_nonempty"
+          ;;
+      esac
+      safe_stage seed-auth-file "$CONTAINER_HOME_DIR" "$seed_path" "$seed_source" \
+        --policy "$seed_policy"
     elif [ -d "$seed_source" ]; then
-      safe_stage copy-tree "$CONTAINER_HOME_DIR" "$seed_path" "$seed_source" \
-        --allow-source-symlinks
+      safe_stage seed-auth-tree "$CONTAINER_HOME_DIR" "$seed_path" "$seed_source"
     else
       safe_stage remove-path "$CONTAINER_HOME_DIR" "$seed_path"
     fi
@@ -441,7 +446,7 @@ PY
       fi
       ;;
   esac
-  safe_stage ensure-directory "$CONTAINER_HOME_DIR" "$(agent_config_rel_dir "$AGENT")"
+  safe_stage ensure-directory "$CONTAINER_HOME_DIR" "$(agent_config_rel_dir "$AGENT")" --mode 700
 
   if [ -n "$CONTAINER_ENV_FILE" ] && [ -f "$CONTAINER_ENV_FILE" ]; then
     CONTAINER_ENV_FILE_EFFECTIVE="$HOST_RUNTIME_DIR/container.env"

@@ -872,10 +872,10 @@ seed_auth_into_home() {
   local home_dir="$3"
   local rel
   local src
-  local dst
   local seed_paths
   local config_dir
-  local destination_parent
+  local policy
+  local staging_script="$CONTAINER_AGENT_LIB_DIR/../../investigation/safe_staging.py"
 
   mkdir -p "$home_dir" || return $?
   seed_paths="$(seed_paths_for_agent "$agent")" || return $?
@@ -888,37 +888,28 @@ seed_auth_into_home() {
       esac
     fi
     src="$auth_root/$rel"
-    dst="$home_dir/$rel"
     if [ -f "$src" ]; then
+      policy="replace"
       case "$agent:$rel" in
         claude:.claude/.credentials.json|claude:.claude/auth.json|codex:.codex/auth.json|pi:.pi/agent/auth.json)
-          # Preserve in-session OAuth token refreshes: if the container home
-          # already has a non-empty regular credential file that is at least as
-          # new as the host source, do not overwrite a rotated refresh token.
-          if [ -f "$dst" ] && [ ! -L "$dst" ] && [ -s "$dst" ] && [ ! "$src" -nt "$dst" ]; then
-            continue
-          fi
+          # Preserve in-session OAuth token refreshes when the container home
+          # already has a non-empty regular credential file at least as new.
+          policy="preserve_newer_nonempty"
           ;;
       esac
-      destination_parent="$(dirname "$dst")" || return $?
-      mkdir -p "$destination_parent" || return $?
-      if [ -L "$dst" ] || { [ -f "$dst" ] && [ ! -w "$dst" ]; }; then
-        rm -f "$dst" || return $?
-      fi
-      cp -p "$src" "$dst" || return $?
+      "$PYTHON_BIN" "$staging_script" seed-auth-file \
+        "$home_dir" "$rel" "$src" --policy "$policy" || return $?
     elif [ -d "$src" ]; then
-      if [ -L "$dst" ]; then
-        rm -f "$dst" || return $?
-      fi
-      mkdir -p "$dst" || return $?
-      cp -R "$src/." "$dst" || return $?
+      "$PYTHON_BIN" "$staging_script" seed-auth-tree \
+        "$home_dir" "$rel" "$src" || return $?
     fi
   done <<< "$seed_paths"
 
   seed_managed_agent_files "$agent" "$auth_root" "$home_dir" || return $?
 
   config_dir="$(agent_config_rel_dir "$agent")" || return $?
-  mkdir -p "$home_dir/$config_dir"
+  "$PYTHON_BIN" "$staging_script" ensure-directory \
+    "$home_dir" "$config_dir" --mode 700 || return $?
 }
 
 seed_managed_agent_files() {
