@@ -20,6 +20,7 @@ from .evaluator_outputs import EvaluatorOutputContractError
 from .task_failure import TASK_CONTRACT_EXIT_CODE, TASK_CONTRACT_FAILURE, write_task_failure
 from .runtime_output import failed_evaluation_evidence
 from .program_spec import entrypoint_relpath_from_spec
+from .safe_staging import remove_path
 from .rubric_checks import (
     COMPARATORS,
     MAX_HARNESS_RUBRICS,
@@ -567,18 +568,27 @@ def _run_direct_evaluation(
             timeout_seconds=timeout_seconds,
             stdout=log,
         )
+    normalized_deliverables = normalize_deliverable_paths(deliverable_paths)
+    deliverable_roots = deliverable_root_names(normalized_deliverables)
     if run.timed_out:
+        for root in deliverable_roots:
+            remove_path(program_dir, root)
         manifest.update(finished_at=_utc_now(), exit_code=124, timeout_seconds=timeout_seconds)
         _write_json(manifest_path, manifest)
         raise SystemExit(f"harness evaluation timed out after {timeout_seconds}s")
     if run.signum is not None:
+        for root in deliverable_roots:
+            remove_path(program_dir, root)
         manifest.update(finished_at=_utc_now(), exit_code=128 + run.signum)
         _write_json(manifest_path, manifest)
         raise SystemExit(128 + run.signum)
     assert run.returncode is not None
+    if run.returncode != 0:
+        for root in deliverable_roots:
+            remove_path(program_dir, root)
     manifest.update(finished_at=_utc_now(), exit_code=run.returncode)
-    if run.returncode == 0 and deliverable_paths:
-        promoted = promoted_deliverables_in_dir(program_dir, deliverable_paths)
+    if run.returncode == 0 and normalized_deliverables:
+        promoted = promoted_deliverables_in_dir(program_dir, normalized_deliverables)
         if promoted:
             manifest["promoted_deliverables"] = list(promoted)
     _write_json(manifest_path, manifest)
@@ -620,6 +630,8 @@ def bootstrap_native_incumbent(
         deliverable_paths = load_task_deliverables(task_dir)
     except ValueError as exc:
         raise SystemExit(f"Invalid task deliverables declaration: {exc}") from exc
+    for root in deliverable_root_names(deliverable_paths):
+        remove_path(program_dir, root)
     return _run_direct_evaluation(
         experiment_dir=experiment_dir,
         evaluate_py=evaluate_py,

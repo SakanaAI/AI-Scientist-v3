@@ -43,7 +43,11 @@ from .host_eval import (
     discard_evaluation_artifacts,
     resolve_host_python,
 )
-from .deliverables import load_task_deliverables, promoted_deliverables_in_dir
+from .deliverables import (
+    load_task_deliverables,
+    promoted_deliverables_in_dir,
+    reject_overlapping_task_and_bundle,
+)
 from .sandbox_outputs import canonicalize_results, copy_promotable_results
 
 logger = logging.getLogger(__name__)
@@ -88,6 +92,7 @@ def evaluate_variant_program_natively(
     task_bundle_dir = task_bundle_dir.resolve()
     evaluate_py = evaluator_source_dir.resolve() / "evaluate.py"
     task_source_dir = task_source_dir.resolve()
+    reject_overlapping_task_and_bundle(task_source_dir, task_bundle_dir)
     if not evaluate_py.is_file():
         raise ValueError(f"missing sealed evaluator: {evaluate_py}")
     if not python_bin.is_file():

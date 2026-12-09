@@ -452,6 +452,7 @@ def _run_single_variant(
             host_python,
         )
         evaluation_completed = False
+        trusted_deliverables: tuple[str, ...] = ()
         try:
             _verify_evaluator_source(
                 evaluator_source_dir,
@@ -460,6 +461,7 @@ def _run_single_variant(
             if not containerize and task_source_dir is None:
                 raise ValueError("native variant evaluation needs the task source directory")
             trusted_task_source = task_source_dir or evaluator_source_dir
+            trusted_deliverables = load_task_deliverables(trusted_task_source)
             evaluation_kwargs: dict[str, Any] = dict(
                 task_bundle_dir=task_bundle_dir,
                 evaluator_source_dir=evaluator_source_dir,
@@ -495,16 +497,9 @@ def _run_single_variant(
         except (OSError, RuntimeError, ValueError) as exc:
             if evaluation_completed:
                 try:
-                    cleanup_deliverables: tuple[str, ...] = ()
-                    try:
-                        cleanup_deliverables = load_task_deliverables(
-                            task_source_dir or evaluator_source_dir
-                        )
-                    except ValueError:
-                        cleanup_deliverables = ()
                     discard_evaluation_artifacts(
                         task_bundle_dir / f"program_{program_index}",
-                        deliverable_paths=cleanup_deliverables,
+                        deliverable_paths=trusted_deliverables,
                     )
                 except OSError as cleanup_error:
                     logger.error(

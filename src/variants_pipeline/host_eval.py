@@ -74,11 +74,12 @@ from src.final_evaluation.runner import (
 
 from .deliverables import (
     TASK_DELIVERABLES_FILENAME,
-    deliverable_parent_dirs,
     deliverable_root_names,
     load_task_deliverables,
     normalize_deliverable_paths,
     promoted_deliverables_in_dir,
+    prune_empty_deliverable_dirs,
+    reject_overlapping_task_and_bundle,
 )
 from .sandbox_outputs import (
     MAX_SANDBOX_OUTPUT_BYTES,
@@ -457,7 +458,7 @@ def _evaluate_brokered_search_locked(
                     broker_environment,
                     deliverable_paths=deliverable_paths,
                 )
-                _prune_empty_deliverable_dirs(results_dir, deliverable_paths)
+                prune_empty_deliverable_dirs(results_dir, deliverable_paths)
                 promoted_deliverables = promoted_deliverables_in_dir(
                     results_dir, deliverable_paths
                 )
@@ -508,6 +509,8 @@ def evaluate_variant_program(
     if os.getuid() == 0:
         raise ValueError("sealed variant evaluation requires a non-root host user")
     task_bundle_dir = task_bundle_dir.resolve()
+    task_source_dir = task_source_dir.resolve()
+    reject_overlapping_task_and_bundle(task_source_dir, task_bundle_dir)
     program_dir = task_bundle_dir / f"program_{program_index}"
     with _sandbox_lease(program_dir) as lease:
         if _recover_stale_sandbox(lease):
@@ -544,12 +547,7 @@ def _evaluate_variant_program_locked(
     task_bundle_dir = task_bundle_dir.resolve()
     evaluator_source_dir = evaluator_source_dir.resolve()
     task_source_dir = task_source_dir.resolve()
-    if (
-        task_source_dir == task_bundle_dir
-        or task_source_dir.is_relative_to(task_bundle_dir)
-        or task_bundle_dir.is_relative_to(task_source_dir)
-    ):
-        raise ValueError("task_source_dir must not overlap task_bundle_dir")
+    reject_overlapping_task_and_bundle(task_source_dir, task_bundle_dir)
     evaluate_py = evaluator_source_dir / "evaluate.py"
     if not evaluate_py.is_file():
         raise ValueError(f"missing sealed evaluator: {evaluate_py}")
@@ -1138,24 +1136,6 @@ def _external_python_symlink_targets(python_bin: Path) -> tuple[Path, ...]:
     return tuple(targets)
 
 
-def _prune_empty_deliverable_dirs(
-    results_dir: Path, deliverable_paths: Iterable[str]
-) -> None:
-    """Remove empty optional deliverable ancestor directories deepest-first."""
-    normalized = normalize_deliverable_paths(deliverable_paths)
-    for relative in sorted(
-        deliverable_parent_dirs(normalized),
-        key=lambda item: item.count("/"),
-        reverse=True,
-    ):
-        directory = results_dir / relative
-        if directory.is_dir() and not directory.is_symlink():
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
-
-
 def _promote_results(results_dir: Path, program_dir: Path) -> None:
     for source in sorted(results_dir.iterdir(), key=lambda path: path.name):
         destination = program_dir / source.name
@@ -1215,7 +1195,7 @@ def _validate_staged_results(
 def _best_effort_task_deliverables(task_source_dir: Path) -> tuple[str, ...]:
     try:
         return load_task_deliverables(task_source_dir)
-    except ValueError:
+    except (ValueError, OSError):
         return ()
 
 
