@@ -905,9 +905,14 @@ if [ "$TWO_STAGE" -eq 1 ]; then
 else
   rm -f "$OUTPUT_DIR/.paper_two_stage_enabled"
 fi
-ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "task" "$TASK_DIR" >/dev/null
-ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "results" "$SOURCE_RESULTS_DIR" >/dev/null
-ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "global_memory" "$GLOBAL_MEMORY_DIR" >/dev/null
+# External-review revision intentionally runs in an isolated container that mounts
+# only OUTPUT_DIR, so sibling symlinks pointing outside OUTPUT_DIR would dangle
+# inside the container. Skip creating those aliases when --external-review is set.
+if [ -z "$EXTERNAL_REVIEW_PATH" ]; then
+  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "task" "$TASK_DIR" >/dev/null
+  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "results" "$SOURCE_RESULTS_DIR" >/dev/null
+  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "global_memory" "$GLOBAL_MEMORY_DIR" >/dev/null
+fi
 # Campaign-level assets (README, aggregated/, extra_tasks/) live at the original
 # RESULTS_DIR, not in the merged parallel-worker source, so read them from there.
 if [ -n "$ABLATIONS_DIR" ] && [ -f "$ABLATIONS_DIR/README.md" ]; then
@@ -917,17 +922,19 @@ elif [ -f "$RESULTS_DIR/README.md" ]; then
 elif [ -f "$SOURCE_RESULTS_DIR/README.md" ]; then
   cp "$SOURCE_RESULTS_DIR/README.md" "$OUTPUT_DIR/results_readme.md"
 fi
-if [ -n "$ABLATIONS_DIR" ] && [ -d "$ABLATIONS_DIR/aggregated" ]; then
-  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$ABLATIONS_DIR/aggregated" >/dev/null
-elif [ -d "$RESULTS_DIR/aggregated" ]; then
-  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$RESULTS_DIR/aggregated" >/dev/null
-elif [ -d "$SOURCE_RESULTS_DIR/aggregated" ]; then
-  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$SOURCE_RESULTS_DIR/aggregated" >/dev/null
-fi
-if [ -n "$ABLATIONS_DIR" ] && [ -d "$ABLATIONS_DIR/extra_tasks" ]; then
-  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "extra_tasks" "$ABLATIONS_DIR/extra_tasks" >/dev/null
-elif [ -d "$RESULTS_DIR/extra_tasks" ]; then
-  ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "extra_tasks" "$RESULTS_DIR/extra_tasks" >/dev/null
+if [ -z "$EXTERNAL_REVIEW_PATH" ]; then
+  if [ -n "$ABLATIONS_DIR" ] && [ -d "$ABLATIONS_DIR/aggregated" ]; then
+    ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$ABLATIONS_DIR/aggregated" >/dev/null
+  elif [ -d "$RESULTS_DIR/aggregated" ]; then
+    ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$RESULTS_DIR/aggregated" >/dev/null
+  elif [ -d "$SOURCE_RESULTS_DIR/aggregated" ]; then
+    ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "aggregated" "$SOURCE_RESULTS_DIR/aggregated" >/dev/null
+  fi
+  if [ -n "$ABLATIONS_DIR" ] && [ -d "$ABLATIONS_DIR/extra_tasks" ]; then
+    ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "extra_tasks" "$ABLATIONS_DIR/extra_tasks" >/dev/null
+  elif [ -d "$RESULTS_DIR/extra_tasks" ]; then
+    ensure_workspace_dir_alias "$REPO_ROOT" "$OUTPUT_DIR" "extra_tasks" "$RESULTS_DIR/extra_tasks" >/dev/null
+  fi
 fi
 
 "$PYTHON_BIN" - "$REPO_ROOT" "$TASK_DIR" "$RESULTS_DIR" "$GLOBAL_MEMORY_DIR" "$SOURCE_RESULTS_DIR" "$OUTPUT_DIR" "$PAPER_MIN_REFS" "$PAPER_MAX_REFS" "$PAPER_PROFILE" "$FINAL_EVALUATION_DIR" "$FINAL_EVALUATION_MODE" "$CONTRACT_TASK_DIR" "$INVESTIGATION_RESULTS_DIR" "$ABLATIONS_DIR" "$FINAL_OUTCOME_POLICY" <<'PY'
@@ -1022,7 +1029,10 @@ stage_venue_file() {
   local paper_format="$2"
   local paper_min_refs="$3"
   local paper_max_refs="$4"
+  PAPER_EDIT_EXTERNAL_REVIEW="$( [ -n "${EXTERNAL_REVIEW_PATH:-}" ] && printf '1' || printf '0' )" \
+  PAPER_EDIT_TASK_DIR="${TASK_DIR:-}" \
   "$PYTHON_BIN" - "$REPO_ROOT" "$venue_source_path" "$OUTPUT_DIR" "$paper_format" "$paper_min_refs" "$paper_max_refs" <<'PY'
+import os
 import sys
 from pathlib import Path
 
@@ -1035,7 +1045,30 @@ paper_max_refs = sys.argv[6]
 
 sys.path.insert(0, str(script_dir))
 from src.orchestrator.paper_venues import page_budget_sentence  # noqa: E402
+from src.investigation.files import read_task_sections  # noqa: E402
 from src.investigation.paper_prompt_context import stage_optional_rendered_doc  # noqa: E402
+
+extra_replacements = {
+    "PAPER_FORMAT": paper_format,
+    "PAPER_PAGE_BUDGET": page_budget_sentence(paper_format),
+    "PAPER_DIR": ".",
+    "PAPER_DATA_PATH": "./paper_data.json",
+    "PAPER_BIB_PATH": "./references.bib",
+    "PAPER_REFERENCES_PROVENANCE_PATH": "./references_provenance.json",
+    "PAPER_FIGURES_DIR": "./figures",
+    "PAPER_FIGURE_PATH": "./figures/run_progression.png",
+    "PAPER_AUTHOR_BLOCK_PATH": "./paper_authors.tex",
+    "PAPER_TEX_PATH": "./paper.tex",
+    "PAPER_CLAIMS_PATH": "./claims_grounding.json",
+    "PAPER_MIN_REFS": paper_min_refs,
+    "PAPER_MAX_REFS": paper_max_refs,
+    "GLOBAL_MEMORY_SUMMARY_PATH": "./global_memory_summary.md",
+}
+host_task_dir = os.environ.get("PAPER_EDIT_TASK_DIR", "")
+if os.environ.get("PAPER_EDIT_EXTERNAL_REVIEW", "") == "1" and not (output_dir / "task").exists() and host_task_dir:
+    task_goal, task_rubrics, _ = read_task_sections(Path(host_task_dir))
+    extra_replacements["TASK_GOAL"] = task_goal
+    extra_replacements["TASK_RUBRICS"] = task_rubrics
 
 stage_optional_rendered_doc(
     source_path=venue_source_path,
@@ -1043,22 +1076,7 @@ stage_optional_rendered_doc(
     workspace_name="VENUE.md",
     task_dir=output_dir / "task",
     results_dir=output_dir / "results",
-    extra_replacements={
-        "PAPER_FORMAT": paper_format,
-        "PAPER_PAGE_BUDGET": page_budget_sentence(paper_format),
-        "PAPER_DIR": ".",
-        "PAPER_DATA_PATH": "./paper_data.json",
-        "PAPER_BIB_PATH": "./references.bib",
-        "PAPER_REFERENCES_PROVENANCE_PATH": "./references_provenance.json",
-        "PAPER_FIGURES_DIR": "./figures",
-        "PAPER_FIGURE_PATH": "./figures/run_progression.png",
-        "PAPER_AUTHOR_BLOCK_PATH": "./paper_authors.tex",
-        "PAPER_TEX_PATH": "./paper.tex",
-        "PAPER_CLAIMS_PATH": "./claims_grounding.json",
-        "PAPER_MIN_REFS": paper_min_refs,
-        "PAPER_MAX_REFS": paper_max_refs,
-        "GLOBAL_MEMORY_SUMMARY_PATH": "./global_memory_summary.md",
-    },
+    extra_replacements=extra_replacements,
 )
 PY
 }
@@ -1072,7 +1090,10 @@ stage_author_block_file() {
   if [ ! -f "$author_block_source_path" ]; then
     return 0
   fi
+  PAPER_EDIT_EXTERNAL_REVIEW="$( [ -n "${EXTERNAL_REVIEW_PATH:-}" ] && printf '1' || printf '0' )" \
+  PAPER_EDIT_TASK_DIR="${TASK_DIR:-}" \
   "$PYTHON_BIN" - "$REPO_ROOT" "$author_block_source_path" "$OUTPUT_DIR" <<'PY'
+import os
 import sys
 from pathlib import Path
 
@@ -1081,7 +1102,15 @@ author_block_source_path = Path(sys.argv[2])
 output_dir = Path(sys.argv[3])
 
 sys.path.insert(0, str(script_dir))
+from src.investigation.files import read_task_sections  # noqa: E402
 from src.investigation.paper_prompt_context import stage_optional_rendered_doc  # noqa: E402
+
+extra_replacements: dict[str, str] = {}
+host_task_dir = os.environ.get("PAPER_EDIT_TASK_DIR", "")
+if os.environ.get("PAPER_EDIT_EXTERNAL_REVIEW", "") == "1" and not (output_dir / "task").exists() and host_task_dir:
+    task_goal, task_rubrics, _ = read_task_sections(Path(host_task_dir))
+    extra_replacements["TASK_GOAL"] = task_goal
+    extra_replacements["TASK_RUBRICS"] = task_rubrics
 
 stage_optional_rendered_doc(
     source_path=author_block_source_path,
@@ -1089,6 +1118,7 @@ stage_optional_rendered_doc(
     workspace_name="paper_authors.tex",
     task_dir=output_dir / "task",
     results_dir=output_dir / "results",
+    extra_replacements=extra_replacements or None,
 )
 PY
 }
@@ -1125,8 +1155,10 @@ seed_edit_workspace() {
     return 0
   fi
 
+  PAPER_EDIT_EXTERNAL_REVIEW="$( [ -n "${EXTERNAL_REVIEW_PATH:-}" ] && printf '1' || printf '0' )" \
   "$PYTHON_BIN" - "$EDIT_PAPER_DIR" "$OUTPUT_DIR" "$FIGURE_REFRESH_MODE" "$RESOLVED_REFERENCE_MODE" "${EDIT_PROGRAM_PATHS[@]}" -- "${OLD_PROGRAM_PATHS[@]}" <<'PY'
 import json
+import os
 import stat
 import shutil
 import sys
@@ -1143,6 +1175,7 @@ edit_paper_dir = Path(sys.argv[1]).expanduser().resolve()
 output_dir = Path(sys.argv[2]).expanduser().resolve()
 figure_refresh_mode = sys.argv[3]
 reference_mode = sys.argv[4]
+external_review_mode = os.environ.get("PAPER_EDIT_EXTERNAL_REVIEW", "") == "1"
 raw_rest = sys.argv[5:]
 separator_idx = raw_rest.index("--") if "--" in raw_rest else len(raw_rest)
 edit_programs = [Path(item).expanduser().resolve() for item in raw_rest[:separator_idx] if item]
@@ -1309,13 +1342,32 @@ if isinstance(task_names, list):
         linked_results_tasks.append(
             {
                 "task_name": task_name,
-                "aggregated_workspace_path": f"./aggregated/{task_name}",
+                "aggregated_workspace_path": "" if external_review_mode else f"./aggregated/{task_name}",
                 "extra_task_workspace_path": (
-                    f"./extra_tasks/{task_name}" if (output_dir / "extra_tasks" / task_name).exists() else ""
+                    ""
+                    if external_review_mode
+                    else (
+                        f"./extra_tasks/{task_name}"
+                        if (output_dir / "extra_tasks" / task_name).exists()
+                        else ""
+                    )
                 ),
                 "variant_rows": variant_rows,
             }
         )
+
+if external_review_mode:
+    interpretation_guidance = [
+        "This external-review revision runs in an isolated workspace containing only staged revision files (paper_data.json, ./previous_paper/, ./revision_feedback.json, ./revision_feedback.md, and ./source_evidence/ when present); sibling result aliases are not mounted.",
+        "Use paper_data.json as the canonical quantitative evidence source and map from evaluated results to task families and variant families, and consult ./source_evidence/ when present for inspectable implementation code.",
+        "Distinguish family-level evaluated evidence from exact file-level provenance. If inspectable source code is unavailable in this workspace, qualify or narrow implementation-specific claims instead of claiming there are no evaluation results.",
+    ]
+else:
+    interpretation_guidance = [
+        "Use paper_data.json plus aggregated/ and extra_tasks/ as the canonical map from evaluated results to task families and variant families.",
+        "If a staged new-program input appears to implement the same method family as an evaluated variant family in the results bundle, treat that as grounded family-level evaluation evidence.",
+        "Distinguish family-level evaluated evidence from exact file-level provenance. If the exact source file used for evaluation is not recoverable, say that provenance is indirect instead of claiming there are no evaluation results.",
+    ]
 
 context = {
     "mode": "edit_existing_paper",
@@ -1330,11 +1382,7 @@ context = {
     "results_task_linkage": {
         "paper_data_task_names": [str(item).strip() for item in task_names] if isinstance(task_names, list) else [],
         "linked_results_tasks": linked_results_tasks,
-        "interpretation_guidance": [
-            "Use paper_data.json plus aggregated/ and extra_tasks/ as the canonical map from evaluated results to task families and variant families.",
-            "If a staged new-program input appears to implement the same method family as an evaluated variant family in the results bundle, treat that as grounded family-level evaluation evidence.",
-            "Distinguish family-level evaluated evidence from exact file-level provenance. If the exact source file used for evaluation is not recoverable, say that provenance is indirect instead of claiming there are no evaluation results.",
-        ],
+        "interpretation_guidance": interpretation_guidance,
     },
 }
 
@@ -1343,30 +1391,59 @@ context = {
     encoding="utf-8",
 )
 
-lines = [
-    "# Paper Edit Context",
-    "",
-    f"- Existing paper snapshot: `./previous_paper`",
-    f"- Figure refresh mode: `{figure_refresh_mode}`",
-    f"- Reference mode: `{reference_mode}`",
-    "",
-    "## Editing Contract",
-    "",
-    "- Treat the current `paper.tex` and `claims_grounding.json` as seeded drafts to revise surgically.",
-    "- Prior programs, reasoning, and validated contributions remain in scope unless the new artifacts force a grounded correction.",
-    "- Prefer preserving valid sections, tables, captions, and references over rewriting them.",
-    "- Update contributions and method text so they remain jointly consistent with the seeded paper and the staged program inputs.",
-    "- Before editing the abstract, introduction, method, contributions, or cross-domain generalization claims, inspect the staged program inputs directly and audit which manuscript claims are shared versus setting-specific.",
-    "- If a mechanism is absent from one staged implementation, scope that claim explicitly instead of presenting it as universal.",
-    "- Use `paper_data.json` together with `./aggregated/` and `./extra_tasks/` as the canonical bridge from evaluated results to task families and variant families.",
-    "- If staged new-program inputs align with evaluated variant families in the results bundle, treat that as grounded family-level evidence even when exact file-level provenance is unavailable.",
-    "- Do not say a staged new-program input has no evaluation results when the results bundle contains matching evaluated task/variant families. Instead distinguish indirect family-level linkage from direct file-level provenance.",
-    "- Before finalizing `paper.tex`, write `./method_scope_audit.md` and `./method_scope_audit.json` summarizing the shared method family, setting-specific mechanisms, and any manuscript claims that must be narrowed.",
-    "- Keep the manuscript within the venue page budget; compress or localize changes before expanding scope.",
-    "",
-    "## New Program Inputs",
-    "",
-]
+if external_review_mode:
+    source_evidence_note = (
+        "`./source_evidence/` (staged in this workspace)"
+        if "source_evidence" in seeded_artifacts
+        else "`./source_evidence/` (not staged in this run)"
+    )
+    lines = [
+        "# Paper Edit Context",
+        "",
+        f"- Existing paper snapshot: `./previous_paper`",
+        f"- Figure refresh mode: `{figure_refresh_mode}`",
+        f"- Reference mode: `{reference_mode}`",
+        f"- Source evidence: {source_evidence_note}",
+        "",
+        "## Editing Contract",
+        "",
+        "- Treat the current `paper.tex` and `claims_grounding.json` as seeded drafts to revise surgically.",
+        "- Prior programs, reasoning, and validated contributions remain in scope unless the grounded artifacts force a correction.",
+        "- Prefer preserving valid sections, tables, captions, and references over rewriting them.",
+        "- Rely only on the staged artifacts inside this isolated revision workspace: `paper_data.json`, `./previous_paper/`, `./revision_feedback.json`, `./revision_feedback.md`, and `./source_evidence/` when present. Sibling run directories are intentionally not mounted.",
+        "- Use `paper_data.json` as the canonical quantitative evidence source and map from evaluated results to task families and variant families.",
+        "- Before editing implementation-specific method claims, inspect `./source_evidence/` when present; if inspectable source code is unavailable in this workspace, narrow or qualify those claims instead of inventing details.",
+        "- Before finalizing `paper.tex`, write `./method_scope_audit.md` and `./method_scope_audit.json` summarizing the shared method family, setting-specific mechanisms, and any manuscript claims that must be narrowed.",
+        "- Keep the manuscript within the venue page budget; compress or localize changes before expanding scope.",
+        "",
+        "## New Program Inputs",
+        "",
+    ]
+else:
+    lines = [
+        "# Paper Edit Context",
+        "",
+        f"- Existing paper snapshot: `./previous_paper`",
+        f"- Figure refresh mode: `{figure_refresh_mode}`",
+        f"- Reference mode: `{reference_mode}`",
+        "",
+        "## Editing Contract",
+        "",
+        "- Treat the current `paper.tex` and `claims_grounding.json` as seeded drafts to revise surgically.",
+        "- Prior programs, reasoning, and validated contributions remain in scope unless the new artifacts force a grounded correction.",
+        "- Prefer preserving valid sections, tables, captions, and references over rewriting them.",
+        "- Update contributions and method text so they remain jointly consistent with the seeded paper and the staged program inputs.",
+        "- Before editing the abstract, introduction, method, contributions, or cross-domain generalization claims, inspect the staged program inputs directly and audit which manuscript claims are shared versus setting-specific.",
+        "- If a mechanism is absent from one staged implementation, scope that claim explicitly instead of presenting it as universal.",
+        "- Use `paper_data.json` together with `./aggregated/` and `./extra_tasks/` as the canonical bridge from evaluated results to task families and variant families.",
+        "- If staged new-program inputs align with evaluated variant families in the results bundle, treat that as grounded family-level evidence even when exact file-level provenance is unavailable.",
+        "- Do not say a staged new-program input has no evaluation results when the results bundle contains matching evaluated task/variant families. Instead distinguish indirect family-level linkage from direct file-level provenance.",
+        "- Before finalizing `paper.tex`, write `./method_scope_audit.md` and `./method_scope_audit.json` summarizing the shared method family, setting-specific mechanisms, and any manuscript claims that must be narrowed.",
+        "- Keep the manuscript within the venue page budget; compress or localize changes before expanding scope.",
+        "",
+        "## New Program Inputs",
+        "",
+    ]
 if skipped_snapshot_entries:
     lines.extend(["## Snapshot Exceptions", ""])
     for row in skipped_snapshot_entries:
@@ -1387,7 +1464,10 @@ else:
 
 if linked_results_tasks:
     lines.extend(["", "## Results Linkage", ""])
-    lines.append("- Treat these task directories as grounded evaluation evidence available to this edit run:")
+    if external_review_mode:
+        lines.append("- Grounded evaluation tasks and variants recorded in `paper_data.json` for this revision:")
+    else:
+        lines.append("- Treat these task directories as grounded evaluation evidence available to this edit run:")
     for task_row in linked_results_tasks:
         task_name = str(task_row.get("task_name", "")).strip()
         aggregated_workspace_path = str(task_row.get("aggregated_workspace_path", "")).strip()
@@ -1417,12 +1497,19 @@ if linked_results_tasks:
                     variant_labels.append(" | ".join(label_bits))
             if variant_labels:
                 lines.append("  - Variants: " + "; ".join(variant_labels))
-    lines.extend(
-        [
-            "- Interpret these task/variant directories as the grounded map from results to settings.",
-            "- When a staged input appears to implement the same evaluated method family, say so explicitly and distinguish direct file provenance from indirect family-level linkage.",
-        ]
-    )
+    if external_review_mode:
+        lines.extend(
+            [
+                "- Use `paper_data.json` for the evaluated metrics across these tasks and variants (sibling result directories are not mounted in this isolated workspace).",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "- Interpret these task/variant directories as the grounded map from results to settings.",
+                "- When a staged input appears to implement the same evaluated method family, say so explicitly and distinguish direct file provenance from indirect family-level linkage.",
+            ]
+        )
 
 (output_dir / "paper_edit_context.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PY
@@ -1781,6 +1868,8 @@ render_prompt() {
 
   (
     cd "$OUTPUT_DIR"
+    PAPER_EDIT_EXTERNAL_REVIEW="$( [ -n "${EXTERNAL_REVIEW_PATH:-}" ] && printf '1' || printf '0' )" \
+    PAPER_EDIT_TASK_DIR="${TASK_DIR:-}" \
     "$PYTHON_BIN" - "$REPO_ROOT" "$template_path" "$main_prompt_path" "$RESULTS_DIR" "$GLOBAL_MEMORY_DIR" "$PAPER_MIN_REFS" "$PAPER_MAX_REFS" "$PAPER_FORMAT" "$PAPER_WRITER_SKILL" "$PAPER_REVIEW_ROUNDS" <<'PY'
 import json
 import os
@@ -1805,7 +1894,7 @@ from src.investigation.paper_prompt_context import (  # noqa: E402
     paper_workspace_context_replacements,
     venue_context_text,
 )
-from src.investigation.files import load_instructions  # noqa: E402
+from src.investigation.files import load_instructions, read_task_sections  # noqa: E402
 
 state_store.ensure_histories(campaign_results_dir)
 state_store.ensure_global_memory_files(global_memory_dir)
@@ -1946,6 +2035,11 @@ extra = {
     "PAPER_EDIT_CONTEXT_JSON_PATH": "./paper_edit_context.json",
 }
 extra.update(paper_workspace_context_replacements(Path(".")))
+host_task_dir = os.environ.get("PAPER_EDIT_TASK_DIR", "")
+if os.environ.get("PAPER_EDIT_EXTERNAL_REVIEW", "") == "1" and not task_dir_display.exists() and host_task_dir:
+    task_goal, task_rubrics, _ = read_task_sections(Path(host_task_dir))
+    extra["TASK_GOAL"] = task_goal
+    extra["TASK_RUBRICS"] = task_rubrics
 
 prompt = load_instructions(instruct_path, task_dir_display, results_dir_display, extra)
 print(prompt)
@@ -1985,6 +2079,10 @@ run_prompt_stage() {
     < "$stage_log_pipe" &
   TEE_PID=$!
 
+  local stage_mount_root="$RESULTS_DIR"
+  if [ -n "${EXTERNAL_REVIEW_PATH:-}" ]; then
+    stage_mount_root="$OUTPUT_DIR"
+  fi
   (
     exec 3>&-
     AGENT_PROMPT_FILE="$agent_prompt_file" \
@@ -1999,7 +2097,7 @@ run_prompt_stage() {
       "$CONTAINER_NETWORK" \
       "$CONTAINER_HOME_DIR" \
       "$CONTAINER_ENV_FILE" \
-      "$RESULTS_DIR"
+      "$stage_mount_root"
   ) > "$stage_log_pipe" 2>&1 &
   AGENT_PID=$!
 
@@ -2239,8 +2337,13 @@ FIGURE_QUALITY_REPAIR_SNAPSHOT_DIR=""
 FIGURE_QUALITY_REPAIR_SNAPSHOT_SHA256=""
 FIGURE_QUALITY_REPAIR_AGENT_QUIESCED=0
 ACTIVE_READONLY_AUDIT_WORKSPACE=""
-export GLOBAL_MEMORY_JSONL_FILE="$OUTPUT_DIR/global_memory/memory.jsonl"
-export GLOBAL_MEMORY_MD_FILE="$OUTPUT_DIR/global_memory/memory.md"
+if [ -n "$EXTERNAL_REVIEW_PATH" ]; then
+  export GLOBAL_MEMORY_JSONL_FILE="$GLOBAL_MEMORY_DIR/memory.jsonl"
+  export GLOBAL_MEMORY_MD_FILE="$GLOBAL_MEMORY_DIR/memory.md"
+else
+  export GLOBAL_MEMORY_JSONL_FILE="$OUTPUT_DIR/global_memory/memory.jsonl"
+  export GLOBAL_MEMORY_MD_FILE="$OUTPUT_DIR/global_memory/memory.md"
+fi
 
 cleanup_run_processes() {
   local agent_session_stopped=1
@@ -3898,6 +4001,10 @@ run_readonly_evidence_audit_stage() {
     < "$stage_log_pipe" &
   TEE_PID=$!
 
+  local audit_mount_root="$RESULTS_DIR"
+  if [ -n "${EXTERNAL_REVIEW_PATH:-}" ]; then
+    audit_mount_root="$stage_work_dir"
+  fi
   (
     exec 3>&-
     export AGENT_WORKDIR_READONLY=1
@@ -3906,7 +4013,7 @@ run_readonly_evidence_audit_stage() {
       run_agent_prompt \
         "$AGENT" "$prompt_text" "$AGENT_MODEL" "$AGENT_PROFILE" \
         "$stage_work_dir" "$CONTAINERIZE" "$CONTAINER_IMAGE" \
-        "$CONTAINER_NETWORK" "$CONTAINER_HOME_DIR" "$CONTAINER_ENV_FILE" "$RESULTS_DIR"
+        "$CONTAINER_NETWORK" "$CONTAINER_HOME_DIR" "$CONTAINER_ENV_FILE" "$audit_mount_root"
   ) > "$stage_log_pipe" 2>&1 &
   AGENT_PID=$!
   PAPER_EDIT_AUDIT_LAST_HEARTBEAT_EPOCH="$(date +%s)"

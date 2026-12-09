@@ -816,3 +816,275 @@ def test_renderer_receives_explicit_model(tmp_path: Path) -> None:
             assert "--model" not in args, case
         else:
             assert args[args.index("--model") + 1] == expected_model, case
+
+
+# --- external-review workspace isolation and mount boundary ------------------
+
+
+def _alias_setup_block() -> str:
+    start = SCRIPT_TEXT.index("# External-review revision intentionally runs in an isolated container")
+    end = SCRIPT_TEXT.index('"$PYTHON_BIN" - "$REPO_ROOT" "$TASK_DIR"', start)
+    return SCRIPT_TEXT[start:end]
+
+
+def test_paper_edit_workspace_aliases_skipped_for_external_review_and_kept_otherwise(
+    tmp_path: Path,
+) -> None:
+    task_dir = tmp_path / "task"
+    results_dir = tmp_path / "investigation"
+    ablations_dir = tmp_path / "ablations"
+    global_memory_dir = tmp_path / "global_memory"
+    for directory in (
+        task_dir,
+        results_dir / "aggregated",
+        results_dir / "extra_tasks",
+        ablations_dir / "aggregated",
+        ablations_dir / "extra_tasks",
+        global_memory_dir,
+    ):
+        directory.mkdir(parents=True)
+    (ablations_dir / "README.md").write_text("# Campaign README\n", encoding="utf-8")
+
+    alias_block = _alias_setup_block()
+    for mode, external_review_path in (("normal", ""), ("revision", str(tmp_path / "review.json"))):
+        output_dir = tmp_path / f"out_{mode}"
+        output_dir.mkdir()
+        shell = f"""
+set -euo pipefail
+source {shlex.quote(str((REPO / CONTAINER_LIBRARY).resolve()))}
+source {shlex.quote(str((REPO / "src/scripts/lib/task_pathing.sh").resolve()))}
+REPO_ROOT={shlex.quote(str(REPO.resolve()))}
+PYTHON_BIN={shlex.quote(sys.executable)}
+OUTPUT_DIR={shlex.quote(str(output_dir))}
+TASK_DIR={shlex.quote(str(task_dir))}
+RESULTS_DIR={shlex.quote(str(results_dir))}
+SOURCE_RESULTS_DIR={shlex.quote(str(results_dir))}
+GLOBAL_MEMORY_DIR={shlex.quote(str(global_memory_dir))}
+ABLATIONS_DIR={shlex.quote(str(ablations_dir))}
+EXTERNAL_REVIEW_PATH={shlex.quote(external_review_path)}
+{alias_block}
+"""
+        _bash(shell, check=True, timeout=10)
+
+        assert (output_dir / "results_readme.md").read_text(encoding="utf-8") == "# Campaign README\n"
+        assert not (output_dir / "results_readme.md").is_symlink()
+
+        aliases = ("task", "results", "global_memory", "aggregated", "extra_tasks")
+        if external_review_path:
+            for name in aliases:
+                candidate = output_dir / name
+                assert not candidate.exists() and not candidate.is_symlink(), (mode, name)
+        else:
+            for name in aliases:
+                candidate = output_dir / name
+                assert candidate.is_symlink(), (mode, name)
+                assert candidate.resolve().is_dir(), (mode, name)
+            assert (output_dir / "aggregated").resolve() == (ablations_dir / "aggregated").resolve()
+            assert (output_dir / "extra_tasks").resolve() == (ablations_dir / "extra_tasks").resolve()
+
+
+def _install_fake_docker(bin_dir: Path, argv_log: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:2] == ['info']:\n"
+        "    raise SystemExit(0)\n"
+        f"Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "print('{\"type\":\"result\",\"subtype\":\"success\"}')\n",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+
+
+def test_paper_edit_container_mount_isolates_external_review_to_workdir(tmp_path: Path) -> None:
+    run_prompt_fn = _function_block(SCRIPT_TEXT, "run_prompt_stage", "stage_expected_outputs_ready")
+    audit_stage_fn = "\n".join(
+        (
+            _function_block(SCRIPT_TEXT, "paper_edit_audit_maybe_heartbeat", "run_readonly_evidence_audit_stage"),
+            _function_block(SCRIPT_TEXT, "run_readonly_evidence_audit_stage", "run_required_evidence_audit"),
+        )
+    )
+
+    cases = [
+        ("revision_outside_results", True, "revision/attempt_01", False),
+        ("revision_inside_results", True, "investigation/paper/edit_01", False),
+        ("normal_inside_results", False, "investigation/paper/edit_01", True),
+    ]
+    for case_name, is_revision, rel_output, expects_results_mount in cases:
+        case_dir = tmp_path / case_name
+        results_dir = case_dir / "investigation"
+        output_dir = case_dir / rel_output
+        home_dir = case_dir / "container-home"
+        bin_dir = case_dir / "bin"
+        argv_log = case_dir / "docker_argv.json"
+        for directory in (results_dir, output_dir, home_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        _install_fake_docker(bin_dir, argv_log)
+
+        shell = f"""
+set -euo pipefail
+export PATH={shlex.quote(str(bin_dir))}:"$PATH"
+source {shlex.quote(str((REPO / CONTAINER_LIBRARY).resolve()))}
+{run_prompt_fn}
+AGENT=codex
+AGENT_MODEL=
+AGENT_PROFILE=
+AGENT_REASONING_EFFORT=
+CONTAINERIZE=1
+CONTAINER_IMAGE=example-image:latest
+CONTAINER_NETWORK=none
+CONTAINER_HOME_DIR={shlex.quote(str(home_dir))}
+CONTAINER_ENV_FILE=
+AGENT_CONTAINER_MOUNT_DOCKER_SOCK=0
+AGENT_CONTAINER_EXTRA_MOUNTS=
+AGENT_CONTAINER_PASSTHROUGH_KEYS=
+AGENT_CONTAINER_SECRET_PASSTHROUGH_KEYS=
+AGENT_CONTAINER_RESTRICT_ENV=1
+RESULTS_DIR={shlex.quote(str(results_dir))}
+OUTPUT_DIR={shlex.quote(str(output_dir))}
+EXTERNAL_REVIEW_PATH={shlex.quote(str(case_dir / 'review.json') if is_revision else '')}
+PYTHON_BIN={shlex.quote(sys.executable)}
+TIMESTAMP=test
+AGENT_LOG_MAX_BYTES=100000
+INTERRUPTED=0
+AGENT_PID=
+TEE_PID=
+LOG_PIPE=
+ACTIVE_COST_LOG=
+ACTIVE_COST_STAGE=
+ACTIVE_COST_INVOCATION=
+exec 3> "$OUTPUT_DIR/trusted-events"
+paper_maybe_heartbeat() {{ :; }}
+stage_expected_outputs_ready() {{ return 1; }}
+stage_log_reports_success() {{ return 1; }}
+record_headless_cost_log() {{ :; }}
+headless_cost_status() {{ printf ok; }}
+run_prompt_stage revision 'revise paper' "$OUTPUT_DIR/prompt.md" "$OUTPUT_DIR/stage.log"
+"""
+        result = _bash(shell, check=True, timeout=15)
+        docker_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        log_text = (output_dir / "stage.log").read_text(encoding="utf-8")
+        volume_specs = [
+            docker_argv[i + 1]
+            for i, arg in enumerate(docker_argv[:-1])
+            if arg == "-v"
+        ]
+        workdir_arg = docker_argv[docker_argv.index("-w") + 1]
+
+        assert "outside mount root" not in log_text, (case_name, log_text)
+        assert "outside mount root" not in result.stderr, (case_name, result.stderr)
+        assert "/var/run/docker.sock:/var/run/docker.sock" not in volume_specs, case_name
+        if expects_results_mount:
+            assert f"{results_dir}:/workspace" in volume_specs, (case_name, volume_specs)
+            assert workdir_arg == "/workspace/paper/edit_01", (case_name, workdir_arg)
+        else:
+            assert f"{output_dir}:/workspace" in volume_specs, (case_name, volume_specs)
+            assert f"{results_dir}:/workspace" not in volume_specs, (case_name, volume_specs)
+            assert workdir_arg == "/workspace", (case_name, workdir_arg)
+
+    # Read-only evidence audit under --external-review mounts only stage_work_dir:ro without fallback warning.
+    audit_dir = tmp_path / "revision_readonly_audit"
+    results_dir = audit_dir / "investigation"
+    output_dir = audit_dir / "revision" / "attempt_01"
+    stage_work_dir = audit_dir / "readonly-audit"
+    home_dir = audit_dir / "container-home"
+    bin_dir = audit_dir / "bin"
+    argv_log = audit_dir / "docker_argv.json"
+    for directory in (results_dir, output_dir, stage_work_dir, home_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    (stage_work_dir / "audit.md").write_text("audit prompt\n", encoding="utf-8")
+    _install_fake_docker(bin_dir, argv_log)
+
+    audit_shell = f"""
+set -euo pipefail
+export PATH={shlex.quote(str(bin_dir))}:"$PATH"
+source {shlex.quote(str((REPO / CONTAINER_LIBRARY).resolve()))}
+{audit_stage_fn}
+AGENT=codex
+AGENT_MODEL=
+AGENT_PROFILE=
+AGENT_REASONING_EFFORT=
+CONTAINERIZE=1
+CONTAINER_IMAGE=example-image:latest
+CONTAINER_NETWORK=none
+CONTAINER_HOME_DIR={shlex.quote(str(home_dir))}
+CONTAINER_ENV_FILE=
+AGENT_CONTAINER_MOUNT_DOCKER_SOCK=0
+AGENT_CONTAINER_EXTRA_MOUNTS=
+AGENT_CONTAINER_PASSTHROUGH_KEYS=
+AGENT_CONTAINER_SECRET_PASSTHROUGH_KEYS=
+AGENT_CONTAINER_RESTRICT_ENV=1
+RESULTS_DIR={shlex.quote(str(results_dir))}
+OUTPUT_DIR={shlex.quote(str(output_dir))}
+EXTERNAL_REVIEW_PATH={shlex.quote(str(audit_dir / 'review.json'))}
+PYTHON_BIN={shlex.quote(sys.executable)}
+TIMESTAMP=test
+AGENT_LOG_MAX_BYTES=100000
+PAPER_HEARTBEAT_SECONDS=60
+INTERRUPTED=0
+AGENT_PID=
+TEE_PID=
+LOG_PIPE=
+ACTIVE_COST_LOG=
+ACTIVE_COST_STAGE=
+ACTIVE_COST_INVOCATION=
+exec 3> "$OUTPUT_DIR/trusted-events"
+paper_maybe_heartbeat() {{ :; }}
+record_headless_cost_log() {{ :; }}
+headless_cost_status() {{ printf ok; }}
+run_readonly_evidence_audit_stage audit 'audit prompt' {shlex.quote(str(stage_work_dir / 'audit.md'))} "$OUTPUT_DIR/audit.log" {shlex.quote(str(stage_work_dir))}
+"""
+    _bash(audit_shell, check=True, timeout=15)
+    audit_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    audit_volumes = [
+        audit_argv[i + 1]
+        for i, arg in enumerate(audit_argv[:-1])
+        if arg == "-v"
+    ]
+    assert f"{stage_work_dir}:/workspace:ro" in audit_volumes, audit_volumes
+    assert audit_argv[audit_argv.index("-w") + 1] == "/workspace"
+    assert "outside mount root" not in (output_dir / "audit.log").read_text(encoding="utf-8")
+
+
+def test_paper_edit_render_prompt_reads_task_sections_in_external_review_without_task_symlink(
+    tmp_path: Path,
+) -> None:
+    render_fn = _function_block(SCRIPT_TEXT, "render_prompt", "run_prompt_stage")
+    task_dir = tmp_path / "secret_host_task_dir"
+    results_dir = tmp_path / "investigation"
+    output_dir = tmp_path / "revision" / "attempt_01"
+    for directory in (task_dir, results_dir, output_dir):
+        directory.mkdir(parents=True)
+    (task_dir / "task.md").write_text(
+        "# Task\n\n## Goal\nPack 26 circles cleanly.\n\n## Rubrics\nNo overlaps allowed.\n",
+        encoding="utf-8",
+    )
+
+    shell = f"""
+set -euo pipefail
+{render_fn}
+stage_venue_file() {{ :; }}
+REPO_ROOT={shlex.quote(str(REPO.resolve()))}
+PYTHON_BIN={shlex.quote(sys.executable)}
+TASK_DIR={shlex.quote(str(task_dir))}
+RESULTS_DIR={shlex.quote(str(results_dir))}
+GLOBAL_MEMORY_DIR={shlex.quote(str(results_dir))}
+OUTPUT_DIR={shlex.quote(str(output_dir))}
+EXTERNAL_REVIEW_PATH={shlex.quote(str(tmp_path / 'review.json'))}
+VENUE_SOURCE_PATH=
+PAPER_FORMAT=iclr
+PAPER_MIN_REFS=10
+PAPER_MAX_REFS=30
+PAPER_WRITER_SKILL=write-paper
+PAPER_REVIEW_ROUNDS=0
+render_prompt {shlex.quote(str((REPO / 'src/prompts/paper_posthoc_ranking.md').resolve()))} {shlex.quote(str((REPO / 'src/prompts/paper_revision.md').resolve()))}
+"""
+    result = _bash(shell, check=True, timeout=15)
+
+    assert "Pack 26 circles cleanly." in result.stdout
+    assert "No overlaps allowed." in result.stdout
+    assert "(missing `task.md`)" not in result.stdout
+    assert str(task_dir) not in result.stdout
