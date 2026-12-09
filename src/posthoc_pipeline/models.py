@@ -8,7 +8,8 @@ import re
 from typing import Any
 
 
-_ANALYSIS_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,127}$")
+ANALYSIS_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,127}$"
+_ANALYSIS_ID_PATTERN = re.compile(ANALYSIS_ID_PATTERN)
 _OUTPUT_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._/-]+$")
 _OUTPUT_SUFFIXES = frozenset({".csv", ".json", ".md", ".pdf", ".png", ".svg", ".tex", ".txt"})
 _IMAGE_OUTPUT_TOKENS = (

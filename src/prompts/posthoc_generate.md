@@ -4,7 +4,7 @@ Write `posthoc_bundle.json` with:
 - `decision`: `propose_analyses` or `no_relevant_analyses`
 - `summary`
 - `analyses`: zero or more entries with
-  - `id`
+  - `id`: lowercase `snake_case` identifier matching `^[a-z0-9][a-z0-9_-]{0,127}$` (used as the analysis directory name; no uppercase letters, spaces, or path separators)
   - `title`
   - `family`
   - `hypothesis`

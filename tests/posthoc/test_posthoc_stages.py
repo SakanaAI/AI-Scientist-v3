@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import pickle
@@ -25,9 +26,21 @@ from src.posthoc_pipeline.extract import (
     restore_verified_evidence,
     verify_staged_evidence,
 )
-from src.posthoc_pipeline.generate import _build_generation_prompt, _parse_posthoc_bundle, generate_analysis_candidates
+from src.posthoc_pipeline.generate import (
+    _DEFAULT_GENERATION_PROMPT,
+    _build_generation_prompt,
+    _parse_posthoc_bundle,
+    generate_analysis_candidates,
+)
 from src.posthoc_pipeline.materialize import materialize_analysis_workspaces
-from src.posthoc_pipeline.models import AnalysisCandidate, AnalysisRunResult, AnalysisSelection, AnalysisSpec, AttemptInspection
+from src.posthoc_pipeline.models import (
+    ANALYSIS_ID_PATTERN,
+    AnalysisCandidate,
+    AnalysisRunResult,
+    AnalysisSelection,
+    AnalysisSpec,
+    AttemptInspection,
+)
 from src.posthoc_pipeline.publish import aggregate_and_publish_valid_analyses
 from src.posthoc_pipeline.select import _apply_selection_constraints, _parse_selection_decisions, validate_and_select_analyses
 from src.posthoc_pipeline.tree_digest import TreeDigestError, tree_digest
@@ -612,14 +625,19 @@ def test_generate_analysis_candidates_parses_bundle_and_prompt_lists_staged_evid
     assert stat.S_IMODE((generation_dir / "posthoc_generate_prompt.md").stat().st_mode) == 0o600
     assert (generation_dir / "evidence" / "aggregated" / "task" / "metric_values.csv").is_file()
 
-    # the generation prompt lists the staged evidence
+    # the generation prompt lists the staged evidence and pins the lowercase id contract
     bundle = tmp_path / "prompt_bundle"
     bundle.mkdir()
     (bundle / "evidence_manifest.json").write_text(
         '{"files":{"evidence/aggregated/task/metric_values.csv":{"size":12}}}\n', encoding="utf-8"
     )
 
-    assert "evidence/aggregated/task/metric_values.csv" in _build_generation_prompt(bundle)
+    rendered_prompt = _build_generation_prompt(bundle)
+    assert "evidence/aggregated/task/metric_values.csv" in rendered_prompt
+    for prompt_text in (rendered_prompt, _DEFAULT_GENERATION_PROMPT):
+        assert ANALYSIS_ID_PATTERN in prompt_text
+        assert "lowercase" in prompt_text
+        assert "snake_case" in prompt_text
 
 
 def _parse_single(analysis: dict[str, Any]) -> tuple[str, list[AnalysisCandidate]]:
@@ -703,6 +721,57 @@ def test_parse_posthoc_bundle_normalizes_plans_outputs_and_analysis_ids() -> Non
 
         assert decision == "propose_analyses", name
         assert [candidate.analysis_id for candidate in candidates] == expected_ids, name
+
+
+@pytest.mark.parametrize(
+    ("name", "analysis", "expected_log_fragments"),
+    [
+        (
+            "uppercase_id_rejected_and_logged",
+            {
+                "id": "A1_stage_attribution_forensics",
+                "title": "Stage Attribution",
+                "family": "forensics",
+            },
+            ("'A1_stage_attribution_forensics'", ANALYSIS_ID_PATTERN),
+        ),
+        (
+            "path_like_id_rejected_and_logged",
+            {"id": "../../outside", "title": "Unsafe", "family": "test"},
+            ("'../../outside'", ANALYSIS_ID_PATTERN),
+        ),
+        (
+            "non_string_id_rejected_and_logged",
+            {"id": 123, "title": "Numeric", "family": "test"},
+            ("123", ANALYSIS_ID_PATTERN),
+        ),
+        (
+            "missing_id_rejected_and_logged",
+            {"title": "Nameless Analysis", "family": "test"},
+            ("missing 'id'", "'Nameless Analysis'"),
+        ),
+        (
+            "missing_required_field_logged_with_id",
+            {"id": "valid_id", "title": "No Family"},
+            ("'valid_id'", "'family'"),
+        ),
+    ],
+)
+def test_parse_posthoc_bundle_logs_rejected_malformed_candidates(
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    analysis: dict[str, Any],
+    expected_log_fragments: tuple[str, ...],
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="src.posthoc_pipeline.generate"):
+        decision, candidates = _parse_single(analysis)
+
+    assert decision == "propose_analyses", name
+    assert candidates == [], name
+    warning_messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warning_messages) == 1, name
+    for fragment in expected_log_fragments:
+        assert fragment in warning_messages[0], (name, warning_messages[0])
 
 
 # --------------------------------------------------------------------------- select
