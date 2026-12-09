@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, TextIO
 
+from .checkpoint_security import redact_sensitive_text
 from .logo import render_logo
 from .paper_events import is_paper_heartbeat, paper_gate_name, paper_gate_qualifier
 from .review_summary import format_review_result, format_revision_review
@@ -495,12 +496,25 @@ class HumanRenderer:
                     "failure",
                 )
             )
+            process_error = fields.get("process_error")
+            if process_error:
+                lines.append(
+                    self._styled(
+                        "  Detail: "
+                        + terminal_text(
+                            redact_sensitive_text(str(process_error)), limit=300
+                        ),
+                        "detail",
+                    )
+                )
         elif not fields.get("rubric_valid", False):
             lines.append(self._styled("  Outcome: FAILED — rubric report invalid", "failure"))
         else:
             lines.append(self._styled("  Outcome: FAILED — rubric checks did not pass", "failure"))
         if self.verbose:
             lines.extend(self._path_lines(fields))
+        elif reason == "process":
+            lines.extend(self._path_lines(fields, absolute=False))
         return lines
 
     def _finished(self, fields: dict[str, Any]) -> list[str]:
@@ -518,6 +532,16 @@ class HumanRenderer:
     def _error(self, event: str, fields: dict[str, Any]) -> list[str]:
         reason = fields.get("reason") or fields.get("error") or fields.get("message") or event
         lines = [self._styled(f"ERROR: {terminal_text(reason, limit=300)}", "failure")]
+        detail = fields.get("error") if fields.get("reason") else None
+        if not detail:
+            detail = fields.get("detail")
+        if detail and str(detail) != str(reason):
+            lines.append(
+                self._styled(
+                    f"  detail: {terminal_text(redact_sensitive_text(str(detail)), limit=300)}",
+                    "detail",
+                )
+            )
         path_lines = self._path_lines(fields, absolute=self.verbose)
         if path_lines:
             lines.extend(path_lines)
@@ -525,7 +549,7 @@ class HumanRenderer:
 
     def _path_lines(self, fields: dict[str, Any], *, absolute: bool = True) -> list[str]:
         lines: list[str] = []
-        for key in ("path", "log_path", "output_dir", "experiment_dir"):
+        for key in ("path", "log_path", "agent_log_path", "output_dir", "experiment_dir"):
             raw = fields.get(key)
             if raw in (None, "none", ""):
                 continue

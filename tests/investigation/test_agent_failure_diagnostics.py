@@ -1,0 +1,221 @@
+"""Regression tests for agent failure diagnostics and terminal error surfacing."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from src.investigation import cli as investigation_cli
+from src.investigation.agent_failure_diagnostics import (
+    diagnose_agent_process_failure,
+    extract_failure_detail,
+    find_agent_log_path,
+)
+from src.investigation.event_logging import EventLogger
+from tests.investigation.test_investigation_cli import CLI, _main_setup, _write_idea_workspace
+
+
+def test_extract_failure_detail_prefers_structured_errors_and_redacts_secrets() -> None:
+    claude_log = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-5-5"}),
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "OAuth token has expired. Please run `claude login`.",
+                }
+            ),
+            json.dumps({"type": "usage", "output_tokens": 0}),
+        ]
+    )
+    assert (
+        extract_failure_detail(claude_log)
+        == "OAuth token has expired. Please run `claude login`."
+    )
+
+    nested_error_log = json.dumps(
+        {"type": "error", "error": {"type": "authentication_error", "message": "401 Unauthorized"}}
+    )
+    assert extract_failure_detail(nested_error_log) == "401 Unauthorized"
+
+    wrapper_banner_only = "\n".join(
+        [
+            "Idea directory: /tmp/idea",
+            "Logging to: /tmp/idea/idea_agent_claude_20261125_173932.log",
+            "Containerized run: image=agentic-scientist/agent-cli:latest network=bridge",
+            "Tokens · idea generation · 0 output · run 5.0k",
+        ]
+    )
+    assert extract_failure_detail(wrapper_banner_only) == ""
+
+    secret_error = "Authentication failed with token sk-ant-secretvalue1234567890abcdef"
+    redacted = extract_failure_detail(secret_error)
+    assert "sk-ant-secretvalue1234567890abcdef" not in redacted
+    assert "<redacted-sensitive-text:" in redacted
+
+
+def test_diagnose_agent_process_failure_reads_agent_log_and_rejects_symlinks(tmp_path: Path) -> None:
+    workspace = tmp_path / "idea_ws"
+    workspace.mkdir()
+    agent_log = workspace / "idea_agent_claude_20261125_173932.log"
+    agent_log.write_text(
+        json.dumps({"type": "system", "subtype": "init"})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "result",
+                "is_error": True,
+                "result": "Failed to authenticate. API Error: 401",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    wrapper_output = (
+        f"Idea directory: {workspace}\n"
+        f"Logging to: {agent_log}\n"
+        "Containerized run: image=test network=bridge\n"
+    )
+
+    detail, found_log = diagnose_agent_process_failure(wrapper_output, workspace)
+    assert found_log == agent_log
+    assert detail == "Failed to authenticate. API Error: 401"
+
+    # Symlinked agent log outside workspace is rejected
+    outside = tmp_path / "outside.log"
+    outside.write_text("should never be read\n", encoding="utf-8")
+    symlink_ws = tmp_path / "symlink_ws"
+    symlink_ws.mkdir()
+    linked = symlink_ws / "idea_agent_claude_20261125_173932.log"
+    linked.symlink_to(outside)
+
+    assert find_agent_log_path(f"Logging to: {linked}\n", symlink_ws) is None
+    detail, found_log = diagnose_agent_process_failure(
+        f"Logging to: {linked}\ndocker: Error response from daemon: container stopped\n",
+        symlink_ws,
+    )
+    assert found_log is None
+    assert detail == "docker: Error response from daemon: container stopped"
+
+
+def test_human_renderer_surfaces_detail_and_agent_log_path_on_process_failures(
+    tmp_path: Path,
+) -> None:
+    stream = io.StringIO()
+    logger = EventLogger(
+        log_format="human",
+        verbose=False,
+        heartbeat_seconds=0,
+        results_dir=tmp_path,
+        worker_index=0,
+        stream=stream,
+        session_id="session-test",
+        timestamp_fn=lambda: "2026-11-25T17:39:00.000Z",
+    )
+    idea_log = tmp_path / "_idea_generation" / "c2" / "wrapper_output.log"
+    idea_agent_log = tmp_path / "_idea_generation" / "c2" / "idea_agent_claude_1.log"
+    logger.emit(
+        "idea_generation_failed",
+        cycle=2,
+        exit=1,
+        reason="idea_generation_exit_nonzero",
+        error="OAuth token expired",
+        log_path=idea_log,
+        agent_log_path=idea_agent_log,
+    )
+    attempt_log = tmp_path / "ideas" / "01_test" / "wrapper_output.log"
+    attempt_agent_log = tmp_path / "ideas" / "01_test" / "agent_claude_1.log"
+    logger.emit(
+        "attempt_summary",
+        cycle=1,
+        elapsed="4.9s",
+        exit=1,
+        combined_score=None,
+        correct=None,
+        rubric_valid=False,
+        attempt_status="fail",
+        failure_reason="process",
+        process_error="API Error: 401 authentication_error",
+        log_path=attempt_log,
+        agent_log_path=attempt_agent_log,
+    )
+    logger.close()
+
+    rendered = stream.getvalue()
+    assert "ERROR: idea_generation_exit_nonzero" in rendered
+    assert "  detail: OAuth token expired" in rendered
+    assert "  log_path: _idea_generation/c2/wrapper_output.log" in rendered
+    assert "  agent_log_path: _idea_generation/c2/idea_agent_claude_1.log" in rendered
+    assert "  Outcome: FAILED — agent process exited 1" in rendered
+    assert "  Detail: API Error: 401 authentication_error" in rendered
+    assert "  log_path: ideas/01_test/wrapper_output.log" in rendered
+    assert "  agent_log_path: ideas/01_test/agent_claude_1.log" in rendered
+
+
+def test_campaign_loop_records_agent_log_detail_on_attempt_and_idea_failures(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "campaign_diag"
+    _, results_dir, cfg = _main_setup(root, max_idea_cycles=2)
+    idea_ws = _write_idea_workspace(
+        root / "cycle1_idea",
+        idea_id="c01_test",
+        title="Test idea",
+        hypothesis="test",
+        plan=["step"],
+        rubrics=[{"id": "score", "description": "improve", "type": "metric"}],
+        notes="",
+    )
+    attempt_dir = results_dir / "ideas" / "01_test_idea"
+    attempt_dir.mkdir(parents=True)
+    attempt_agent_log = attempt_dir / "agent_claude_20261125_173900.log"
+    attempt_agent_log.write_text(
+        json.dumps({"type": "result", "is_error": True, "result": "OAuth refresh failed"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _fake_idea_gen(**kwargs: object) -> investigation_cli.IdeaGenerationResult:
+        cycle_index = kwargs["cycle_index"]
+        output_dir = Path(str(kwargs["output_dir"]))
+        if cycle_index == 1:
+            return investigation_cli.IdeaGenerationResult("ok", 0, idea_ws)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        agent_log = output_dir / "idea_agent_claude_20261125_173930.log"
+        agent_log.write_text("Error: invalid_grant refresh token revoked\n", encoding="utf-8")
+        return investigation_cli.IdeaGenerationResult(
+            f"Logging to: {agent_log}\n", 1, output_dir
+        )
+
+    with (
+        patch(f"{CLI}.load_config", return_value=cfg),
+        patch(f"{CLI}.run_idea_generation", side_effect=_fake_idea_gen),
+        patch(
+            f"{CLI}.run_single_attempt",
+            return_value=investigation_cli.RunAttemptResult(
+                f"Logging to: {attempt_agent_log}\n", 1, attempt_dir
+            ),
+        ),
+    ):
+        exit_code = investigation_cli.main()
+
+    assert exit_code == 2
+    attempt_records = [
+        json.loads(line)
+        for line in (results_dir / "attempts_history.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert attempt_records[0]["process_error"] == "OAuth refresh failed"
+    assert attempt_records[0]["agent_log_path"] == str(attempt_agent_log)
+
+    idea_failures = [
+        json.loads(line)
+        for line in (results_dir / "idea_generation_failures.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(idea_failures) == 2
+    assert idea_failures[0]["detail"] == "Error: invalid_grant refresh token revoked"
+    assert idea_failures[0]["agent_log_path"].endswith("idea_agent_claude_20261125_173930.log")

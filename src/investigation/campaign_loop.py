@@ -12,6 +12,7 @@ from typing import Any, Callable
 from src.orchestrator import rubrics, state as state_store
 
 logger = logging.getLogger(__name__)
+from .agent_failure_diagnostics import diagnose_agent_process_failure
 from .agent_selection import resolve_agent_model, resolve_cycle_agent
 from .config import InvestigationConfig
 from .files import confirm_prune_warning
@@ -277,9 +278,13 @@ def run_cycles_and_finalize(
             failure_reason = ""
             failure_detail = ""
             failure_path: Path | None = None
+            agent_log_path: Path | None = None
             validation_feedback = ""
             if idea_result.exit_code != 0:
                 failure_reason = "idea_generation_exit_nonzero"
+                failure_detail, agent_log_path = diagnose_agent_process_failure(
+                    idea_result.output, idea_workspace
+                )
                 validation_feedback = validation_feedback_from_output(idea_result.output)
             else:
                 harness_incumbent_score = _correct_incumbent_score(
@@ -317,6 +322,7 @@ def run_cycles_and_finalize(
                 "path": str(failure_path) if failure_path else None,
                 "workspace": str(idea_workspace),
                 "log_path": str(idea_log_path),
+                "agent_log_path": str(agent_log_path) if agent_log_path else None,
             }
             state_store.append_jsonl(
                 state_store.idea_generation_failures_path(results_dir),
@@ -332,6 +338,7 @@ def run_cycles_and_finalize(
                 error=failure_detail or None,
                 path=failure_path,
                 log_path=idea_log_path,
+                agent_log_path=agent_log_path,
                 output_tail=idea_result.output[-1200:] or None,
             )
             if generation_attempt < cfg.execution.max_idea_generation_attempts:
@@ -605,6 +612,12 @@ def run_cycles_and_finalize(
                     best_updated = True
 
         run_failed = attempt_result.exit_code != 0
+        attempt_process_error = ""
+        attempt_agent_log_path: Path | None = None
+        if run_failed:
+            attempt_process_error, attempt_agent_log_path = diagnose_agent_process_failure(
+                attempt_result.output, attempt_workspace
+            )
         attempt_pass = (not run_failed) and validation.valid and validation.overall_pass
         idea_success = attempt_pass
         attempt_status = "pass" if attempt_pass else "fail"
@@ -623,6 +636,8 @@ def run_cycles_and_finalize(
                 str(attempt_result.experiment_dir) if attempt_result.experiment_dir else None
             ),
             "wrapper_output_log": str(attempt_log_path),
+            "agent_log_path": str(attempt_agent_log_path) if attempt_agent_log_path else None,
+            "process_error": attempt_process_error or None,
             "rubric_status_valid": validation.valid,
             "rubric_overall_pass": validation.overall_pass,
             "rubric_error": validation.error,
@@ -728,7 +743,9 @@ def run_cycles_and_finalize(
             rubric_error=validation.error,
             attempt_status=attempt_status,
             failure_reason=attempt_failure_reason,
+            process_error=attempt_process_error or None,
             log_path=attempt_log_path,
+            agent_log_path=attempt_agent_log_path,
         )
         if idea_success:
             log_event_fn(
