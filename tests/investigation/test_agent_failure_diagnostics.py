@@ -13,6 +13,7 @@ from src.investigation.agent_failure_diagnostics import (
     extract_failure_detail,
     find_agent_log_path,
 )
+from src.investigation.checkpoint_security import redact_sensitive_text
 from src.investigation.event_logging import EventLogger
 from tests.investigation.test_investigation_cli import CLI, _main_setup, _write_idea_workspace
 
@@ -56,6 +57,28 @@ def test_extract_failure_detail_prefers_structured_errors_and_redacts_secrets() 
     redacted = extract_failure_detail(secret_error)
     assert "sk-ant-secretvalue1234567890abcdef" not in redacted
     assert "<redacted-sensitive-text:" in redacted
+
+
+def test_redact_sensitive_text_covers_http_auth_cookies_and_oauth_tokens() -> None:
+    samples = [
+        ("Authorization: Bearer super_secret_bearer_token_12345", "super_secret_bearer_token_12345"),
+        ("Authorization: Basic dXNlcjpwYXNzMTIzNDU2", "dXNlcjpwYXNzMTIzNDU2"),
+        ("Proxy-Authorization: Basic cHJveHk6c2VjcmV0OTk=", "cHJveHk6c2VjcmV0OTk="),
+        ("Cookie: session_id=abc123def456ghi789; theme=dark", "abc123def456ghi789"),
+        ("Set-Cookie: sid=xyz987uvw654rst321; HttpOnly", "xyz987uvw654rst321"),
+        ("Header failed: Bearer AbCdEfGhIjKlMnOpQrSt1234", "AbCdEfGhIjKlMnOpQrSt1234"),
+        ("Google error with ya29.a0AfH6SMB_example_token_1234567890", "ya29.a0AfH6SMB_example_token_1234567890"),
+        ("id_token=opaque_id_token_value_123456", "opaque_id_token_value_123456"),
+        ('{"oauth_token": "opaque_oauth_value_987654"}', "opaque_oauth_value_987654"),
+        ("session_token: opaque_session_value_abcdef", "opaque_session_value_abcdef"),
+    ]
+    for sample, leaked in samples:
+        redacted = redact_sensitive_text(sample)
+        assert leaked not in redacted, sample
+        assert "<redacted-sensitive-text:" in redacted, sample
+    assert "<redacted-sensitive-text:" in extract_failure_detail(
+        "HTTP 401 Authorization: Bearer super_secret_bearer_token_12345"
+    )
 
 
 def test_diagnose_agent_process_failure_reads_agent_log_and_rejects_symlinks(tmp_path: Path) -> None:

@@ -60,11 +60,16 @@ _UNIVERSAL_SECRET_PATTERNS = (
         rb"glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|"
         rb"xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{30,})\b"
     ),
+    re.compile(rb"\bya29\.[A-Za-z0-9._-]{20,}"),
     re.compile(rb"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(rb"(?i)(?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+\S+"),
+    re.compile(rb"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(rb"(?i)\b(?:set-)?cookie[\"']?\s*[:=]\s*[^\r\n;\s][^\r\n;]*"),
 )
 _ASSIGNMENT_RE = re.compile(
     rb"(?i)(?:api[_-]?key|api[_-]?token|auth[_-]?token|access[_-]?token|"
-    rb"refresh[_-]?token|client[_-]?secret|secret[_-]?key|aws[_-]?secret[_-]?access[_-]?key|"
+    rb"refresh[_-]?token|id[_-]?token|oauth[_-]?token|session[_-]?token|"
+    rb"client[_-]?secret|secret[_-]?key|aws[_-]?secret[_-]?access[_-]?key|"
     rb"password)"
     rb"[\"']?\s*[:=]\s*(?:[\"'](?P<quoted>[^\"'\r\n]{12,})[\"']|"
     rb"(?P<bare>[^\s,#;]{12,}))"
