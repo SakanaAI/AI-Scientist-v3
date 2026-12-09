@@ -29,17 +29,25 @@ def _paper(tmp_path: Path) -> Path:
     return paper
 
 
-def _run_paper_edit_preparation(source: Path, destination: Path) -> subprocess.CompletedProcess:
+def _run_paper_edit_preparation(
+    source: Path, destination: Path, *, external_review: bool = False
+) -> subprocess.CompletedProcess:
     """Run the embedded python preparation step of paper_edit.sh."""
     script = (ROOT / "src/scripts/paper_edit.sh").read_text()
     marker = '"$PYTHON_BIN" - "$EDIT_PAPER_DIR" "$OUTPUT_DIR" "$FIGURE_REFRESH_MODE"'
     code = script.split(marker, 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    env = os.environ.copy()
+    if external_review:
+        env["PAPER_EDIT_EXTERNAL_REVIEW"] = "1"
+    else:
+        env.pop("PAPER_EDIT_EXTERNAL_REVIEW", None)
     return subprocess.run(
         [sys.executable, "-c", code, str(source), str(destination), "auto", "preserve", "--"],
         capture_output=True,
         text=True,
         check=False,
         timeout=10,
+        env=env,
     )
 
 
@@ -530,3 +538,104 @@ def test_preservation_rejects_unsafe_source(tmp_path: Path, monkeypatch) -> None
 
             with pytest.raises(ValueError, match="revision posthoc"):
                 workspace.preserve_revision_posthoc(case_dir, {})
+
+
+def test_paper_edit_context_omits_unreachable_aliases_in_external_review_and_preserves_normal_edit(
+    tmp_path: Path,
+) -> None:
+    paper_data = {
+        "task_names": ["circpack"],
+        "cross_task_results": {
+            "circpack": {
+                "full_pipeline": {
+                    "variant_id": "full_pipeline",
+                    "variant_kind": "ablation",
+                    "metric_name": "sum_radii",
+                }
+            }
+        },
+        "totals": {"evaluated_programs": 2},
+        "grounding_sources": {},
+    }
+
+    # Non-revision edit mode preserves ./aggregated/ and ./extra_tasks/ linkage guidance unchanged.
+    normal_paper = _paper(tmp_path / "normal")
+    normal_out = tmp_path / "normal" / "edit"
+    _write_data(normal_paper, paper_data)
+    _write_data(normal_out, paper_data)
+    normal_result = _run_paper_edit_preparation(normal_paper, normal_out, external_review=False)
+    assert normal_result.returncode == 0, normal_result.stderr
+    normal_json = json.loads((normal_out / "paper_edit_context.json").read_text(encoding="utf-8"))
+    normal_md = (normal_out / "paper_edit_context.md").read_text(encoding="utf-8")
+    assert normal_json["results_task_linkage"]["linked_results_tasks"] == [
+        {
+            "task_name": "circpack",
+            "aggregated_workspace_path": "./aggregated/circpack",
+            "extra_task_workspace_path": "",
+            "variant_rows": [
+                {
+                    "variant_id": "full_pipeline",
+                    "variant_kind": "ablation",
+                    "metric_name": "sum_radii",
+                }
+            ],
+        }
+    ]
+    assert "aggregated/" in normal_json["results_task_linkage"]["interpretation_guidance"][0]
+    assert "./aggregated/" in normal_md
+    assert "./extra_tasks/" in normal_md
+    assert "- Task `circpack` -> `./aggregated/circpack`" in normal_md
+
+    # External-review revision mode omits unreachable sibling alias paths and guides to staged files.
+    for with_source_evidence in (True, False):
+        case_dir = tmp_path / f"revision_{with_source_evidence}"
+        source_paper = _paper(case_dir) if with_source_evidence else (case_dir / "paper")
+        if not with_source_evidence:
+            source_paper.mkdir(parents=True)
+            (source_paper / "paper.tex").write_text("paper\n", encoding="utf-8")
+        revision_out = case_dir / "attempt_01"
+        _write_data(source_paper, paper_data)
+        _write_data(revision_out, paper_data)
+
+        revision_result = _run_paper_edit_preparation(
+            source_paper, revision_out, external_review=True
+        )
+        assert revision_result.returncode == 0, revision_result.stderr
+
+        revision_json = json.loads(
+            (revision_out / "paper_edit_context.json").read_text(encoding="utf-8")
+        )
+        revision_md = (revision_out / "paper_edit_context.md").read_text(encoding="utf-8")
+        assert revision_json["results_task_linkage"]["linked_results_tasks"] == [
+            {
+                "task_name": "circpack",
+                "aggregated_workspace_path": "",
+                "extra_task_workspace_path": "",
+                "variant_rows": [
+                    {
+                        "variant_id": "full_pipeline",
+                        "variant_kind": "ablation",
+                        "metric_name": "sum_radii",
+                    }
+                ],
+            }
+        ]
+        guidance_text = "\n".join(revision_json["results_task_linkage"]["interpretation_guidance"])
+        assert "./aggregated/" not in guidance_text
+        assert "./extra_tasks/" not in guidance_text
+        assert "paper_data.json" in guidance_text
+        assert "./previous_paper/" in guidance_text
+        assert "./revision_feedback.json" in guidance_text
+        assert "./source_evidence/" in guidance_text
+
+        assert "./aggregated/" not in revision_md
+        assert "./extra_tasks/" not in revision_md
+        assert "- Task `circpack`" in revision_md
+        assert "-> `./aggregated/" not in revision_md
+        assert "paper_data.json" in revision_md
+        assert "./previous_paper/" in revision_md
+        assert "./revision_feedback.json" in revision_md
+        if with_source_evidence:
+            assert "`./source_evidence/` (staged in this workspace)" in revision_md
+        else:
+            assert "`./source_evidence/` (not staged in this run)" in revision_md
