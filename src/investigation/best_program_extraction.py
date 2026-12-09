@@ -274,6 +274,7 @@ def materialize_task_inputs(
     clone_program_dir(
         src_dir=reference_program_dir if reference_program_dir is not None else task_dir / "program_0",
         dst_dir=output_dir / "reference_program",
+        task_source_dir=task_dir,
     )
 
 
@@ -359,6 +360,7 @@ def extract_best_program_bundle(
     clone_program_dir(
         src_dir=best_program_dir,
         dst_dir=output_dir / "program_0",
+        task_source_dir=task_dir,
     )
 
     extraction_manifest = {

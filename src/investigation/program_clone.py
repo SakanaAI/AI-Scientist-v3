@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import math
@@ -10,12 +11,14 @@ import os
 import re
 import shutil
 import stat
+from collections.abc import Iterable
 from pathlib import Path
 
 from .files import evaluation_results_complete
 from .evaluation_evidence import EVIDENCE_FILENAME
 from .program_spec import (
     PROGRAM_SPEC_FILENAME,
+    ProgramSpec,
     ProgramSpecError,
     load_program_spec,
 )
@@ -191,18 +194,57 @@ _MAX_MANIFEST_DELIVERABLES = 64
 _CANDIDATE_PROTECTED_ROOTS = frozenset({"src", PROGRAM_SPEC_FILENAME})
 
 
-def _manifest_deliverable_roots(src_dir: Path) -> set[str]:
-    """Return validated top-level deliverable roots recorded in src_dir/evaluation_manifest.json."""
-    manifest_path = src_dir / "evaluation_manifest.json"
+def _spec_protected_roots(spec: ProgramSpec) -> set[str]:
+    roots = set(_CANDIDATE_PROTECTED_ROOTS)
+    for raw in (spec.code_root, spec.entrypoint.path):
+        cleaned = raw.strip().lstrip("./")
+        if cleaned:
+            roots.add(cleaned.split("/", 1)[0])
+    return roots
+
+
+def _read_regular_json_descriptor(path: Path) -> dict[str, object]:
+    """Descriptor-safely read a regular JSON object without following symlinks or blocking."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        manifest = _read_regular_json(manifest_path)
-    except ValueError:
-        return set()
-    raw = manifest.get("promoted_deliverables")
-    if not isinstance(raw, list) or len(raw) > _MAX_MANIFEST_DELIVERABLES:
-        return set()
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+            raise ValueError(f"artifact unavailable or unsafe: {path.name}") from exc
+        raise ValueError(f"cannot open artifact: {path.name}") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"artifact must be a regular file: {path.name}")
+        if metadata.st_size > _MAX_ARTIFACT_BYTES:
+            raise ValueError(f"artifact is too large: {path.name}")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(descriptor, min(64 * 1024, _MAX_ARTIFACT_BYTES + 1 - total)):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_ARTIFACT_BYTES:
+                raise ValueError(f"artifact is too large: {path.name}")
+    finally:
+        os.close(descriptor)
+    try:
+        value = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid JSON artifact: {path.name}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"artifact must contain a JSON object: {path.name}")
+    return value
+
+
+def _deliverable_roots_from_paths(
+    paths: Iterable[object], *, protected: frozenset[str]
+) -> set[str]:
     roots: set[str] = set()
-    for item in raw:
+    count = 0
+    for item in paths:
+        count += 1
+        if count > _MAX_MANIFEST_DELIVERABLES:
+            return set()
         if (
             not isinstance(item, str)
             or not item
@@ -214,11 +256,44 @@ def _manifest_deliverable_roots(src_dir: Path) -> set[str]:
         root = item.split("/", 1)[0]
         if (
             _SAFE_DELIVERABLE_ROOT.fullmatch(root) is not None
-            and root not in _CANDIDATE_PROTECTED_ROOTS
+            and root not in protected
             and root not in _NONOVERRIDABLE_EXCLUDES
         ):
             roots.add(root)
     return roots
+
+
+def _manifest_deliverable_roots(
+    src_dir: Path, *, protected: frozenset[str] = _CANDIDATE_PROTECTED_ROOTS
+) -> set[str]:
+    """Fallback: read validated deliverable roots from src_dir/evaluation_manifest.json."""
+    try:
+        manifest = _read_regular_json_descriptor(src_dir / "evaluation_manifest.json")
+    except ValueError:
+        return set()
+    raw = manifest.get("promoted_deliverables")
+    if not isinstance(raw, list) or len(raw) > _MAX_MANIFEST_DELIVERABLES:
+        return set()
+    return _deliverable_roots_from_paths(raw, protected=protected)
+
+
+def _clone_deliverable_excludes(
+    src_dir: Path,
+    spec: ProgramSpec,
+    *,
+    task_source_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> frozenset[str]:
+    protected = frozenset(_spec_protected_roots(spec))
+    explicit = tuple(deliverable_paths)
+    if explicit:
+        return frozenset(_deliverable_roots_from_paths(explicit, protected=protected))
+    if task_source_dir is not None:
+        from src.variants_pipeline.deliverables import load_task_deliverables
+
+        trusted = load_task_deliverables(task_source_dir)
+        return frozenset(_deliverable_roots_from_paths(trusted, protected=protected))
+    return frozenset(_manifest_deliverable_roots(src_dir, protected=protected))
 
 
 def _should_copy(
@@ -266,7 +341,13 @@ def _should_copy_dir(
     return True
 
 
-def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
+def clone_program_dir(
+    *,
+    src_dir: Path,
+    dst_dir: Path,
+    task_source_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> None:
     """Clone a program directory into a new destination, respecting program_spec.toml copy rules."""
     src_dir = src_dir.expanduser().resolve()
     dst_dir = dst_dir.expanduser().resolve()
@@ -285,7 +366,12 @@ def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
 
     exclude = spec.copy.exclude
     include = spec.copy.include
-    extra_excludes = frozenset(_manifest_deliverable_roots(src_dir))
+    extra_excludes = _clone_deliverable_excludes(
+        src_dir,
+        spec,
+        task_source_dir=task_source_dir,
+        deliverable_paths=deliverable_paths,
+    )
 
     # Walk and copy deterministically. Prune common huge excluded dirs when includes are empty.
     followlinks = False
@@ -359,11 +445,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Clone a program_<idx> directory into a new variant.")
     parser.add_argument("--from", dest="src", required=True, help="Source program directory")
     parser.add_argument("--to", dest="dst", required=True, help="Destination program directory")
+    parser.add_argument(
+        "--task-source-dir",
+        dest="task_source_dir",
+        default=None,
+        help="Optional host-trusted task directory for declared deliverable exclusions",
+    )
     args = parser.parse_args(argv)
     src_dir = Path(args.src)
     dst_dir = Path(args.dst)
+    task_source_dir = Path(args.task_source_dir) if args.task_source_dir else None
     _require_candidate_source_ready(src_dir=src_dir, dst_dir=dst_dir)
-    clone_program_dir(src_dir=src_dir, dst_dir=dst_dir)
+    clone_program_dir(src_dir=src_dir, dst_dir=dst_dir, task_source_dir=task_source_dir)
     return 0
 
 

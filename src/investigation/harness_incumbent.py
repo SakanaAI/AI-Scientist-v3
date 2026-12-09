@@ -7,12 +7,19 @@ import json
 import math
 import os
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from src.variants_pipeline.deliverables import (
+    deliverable_root_names,
+    load_task_deliverables,
+    normalize_deliverable_paths,
+)
+
 from .files import read_json, resolve_path
-from .program_clone import _NONOVERRIDABLE_EXCLUDES, _manifest_deliverable_roots
+from .program_clone import _NONOVERRIDABLE_EXCLUDES
 from .program_spec import entrypoint_relpath_from_spec
 
 _MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -31,9 +38,10 @@ def _finite_score(raw_score: object) -> float | None:
 _SOURCE_OMITTED_DIRS = frozenset({"__pycache__"})
 
 
-def _program_source_records(program_dir: Path) -> dict[str, str] | None:
+def _program_source_records(
+    program_dir: Path, *, deliverable_roots: frozenset[str] = frozenset()
+) -> dict[str, str] | None:
     """Digest every source file under *program_dir*; ``None`` if the tree has symlinks."""
-    deliverable_roots = _manifest_deliverable_roots(program_dir)
     records: dict[str, str] = {}
     for path in sorted(program_dir.rglob("*")):
         relative = path.relative_to(program_dir)
@@ -50,11 +58,30 @@ def _program_source_records(program_dir: Path) -> dict[str, str] | None:
     return records
 
 
-def seed_matches_validated_baseline(seed_program_dir: Path, baseline_program_dir: Path) -> bool:
+def _trusted_deliverable_roots(
+    *, task_source_dir: Path | None = None, deliverable_paths: Iterable[str] = ()
+) -> frozenset[str]:
+    explicit = tuple(deliverable_paths)
+    if explicit:
+        return frozenset(deliverable_root_names(normalize_deliverable_paths(explicit)))
+    if task_source_dir is not None:
+        return frozenset(deliverable_root_names(load_task_deliverables(task_source_dir)))
+    return frozenset()
+
+
+def seed_matches_validated_baseline(
+    seed_program_dir: Path,
+    baseline_program_dir: Path,
+    *,
+    task_source_dir: Path | None = None,
+    deliverable_paths: Iterable[str] = (),
+) -> bool:
     """Whether a run's seed is the task's validated baseline, by path or by identical sources.
 
     Parallel coordinators hand workers a frozen copy of ``program_0``; the copy earned the
     manifest's baseline score just like the original, so identical sources are accepted.
+    Excluded deliverable roots come exclusively from host-trusted task declarations,
+    never from agent-writable manifests inside candidate directories.
     """
     seed = resolve_path(seed_program_dir)
     baseline = resolve_path(baseline_program_dir)
@@ -63,9 +90,13 @@ def seed_matches_validated_baseline(seed_program_dir: Path, baseline_program_dir
     if not seed.is_dir() or not baseline.is_dir():
         return False
     try:
-        seed_records = _program_source_records(seed)
-        baseline_records = _program_source_records(baseline)
-    except OSError:
+        deliverable_roots = _trusted_deliverable_roots(
+            task_source_dir=task_source_dir,
+            deliverable_paths=deliverable_paths,
+        )
+        seed_records = _program_source_records(seed, deliverable_roots=deliverable_roots)
+        baseline_records = _program_source_records(baseline, deliverable_roots=deliverable_roots)
+    except (OSError, ValueError):
         return False
     return bool(seed_records) and seed_records == baseline_records
 

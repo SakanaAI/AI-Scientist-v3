@@ -59,7 +59,9 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 
-def _freeze_seed_program(seed_program_dir: Path, results_dir: Path) -> Path:
+def _freeze_seed_program(
+    seed_program_dir: Path, results_dir: Path, *, task_source_dir: Path | None = None
+) -> Path:
     """Copy a run's seed beneath its agent-writable investigation workspace."""
     seed_program_dir = resolve_path(seed_program_dir)
     results_dir = resolve_path(results_dir)
@@ -69,7 +71,11 @@ def _freeze_seed_program(seed_program_dir: Path, results_dir: Path) -> Path:
     )
     frozen_seed = snapshot_root / "program_0"
     try:
-        clone_program_dir(src_dir=seed_program_dir, dst_dir=frozen_seed)
+        clone_program_dir(
+            src_dir=seed_program_dir,
+            dst_dir=frozen_seed,
+            task_source_dir=task_source_dir,
+        )
     except Exception:
         shutil.rmtree(snapshot_root, ignore_errors=True)
         raise
@@ -1021,10 +1027,12 @@ def run_main_flow(
 
     results_dir.mkdir(parents=True, exist_ok=True)
     seed_is_validated_baseline = seed_matches_validated_baseline(
-        seed_program_dir, task_seed_program_dir
+        seed_program_dir, task_seed_program_dir, task_source_dir=task_dir
     )
     try:
-        seed_program_dir = _freeze_seed_program(seed_program_dir, results_dir)
+        seed_program_dir = _freeze_seed_program(
+            seed_program_dir, results_dir, task_source_dir=task_dir
+        )
     except (OSError, ProgramSpecError, ValueError) as exc:
         log_event_fn(
             "config_error",
