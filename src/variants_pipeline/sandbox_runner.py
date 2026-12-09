@@ -15,6 +15,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from src.variants_pipeline.deliverables import normalize_deliverable_paths  # noqa: E402
 from src.variants_pipeline.sandbox_outputs import (  # noqa: E402
     build_promotable_frame,
     canonicalize_results,
@@ -32,7 +33,9 @@ def main() -> int:
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--evaluator-uid", type=int, required=True)
     parser.add_argument("--evaluator-gid", type=int, required=True)
+    parser.add_argument("--deliverable", action="append", default=[])
     args = parser.parse_args()
+    deliverable_paths = normalize_deliverable_paths(args.deliverable)
 
     process = subprocess.Popen(
         [
@@ -57,9 +60,13 @@ def main() -> int:
     canonicalize_results(args.results, args.program_name, environment)
     with tempfile.TemporaryDirectory(prefix="variant-promotion-", dir="/tmp") as temporary:
         staging = Path(temporary)
-        copy_promotable_results(args.results, staging)
-        validate_promotable_results(staging, environment, args.program_name)
-        sys.stdout.buffer.write(build_promotable_frame(staging))
+        copy_promotable_results(args.results, staging, deliverable_paths=deliverable_paths)
+        validate_promotable_results(
+            staging, environment, args.program_name, deliverable_paths=deliverable_paths
+        )
+        sys.stdout.buffer.write(
+            build_promotable_frame(staging, deliverable_paths=deliverable_paths)
+        )
     return 0
 
 

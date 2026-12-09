@@ -23,6 +23,7 @@ from src.investigation.safe_staging import (
 
 from .agent_prompt import stage_agent_prompt
 from .constants import ANALYSIS_CSV_SCHEMAS, MAX_EVALS_PER_VARIANT, REQUIRED_RUBRIC_IDS
+from .deliverables import load_task_deliverables
 from .host_eval import (
     HostEvaluationResult,
     discard_evaluation_artifacts,
@@ -458,10 +459,11 @@ def _run_single_variant(
             )
             if not containerize and task_source_dir is None:
                 raise ValueError("native variant evaluation needs the task source directory")
+            trusted_task_source = task_source_dir or evaluator_source_dir
             evaluation_kwargs: dict[str, Any] = dict(
                 task_bundle_dir=task_bundle_dir,
                 evaluator_source_dir=evaluator_source_dir,
-                task_source_dir=task_source_dir or task_bundle_dir,
+                task_source_dir=trusted_task_source,
                 program_index=program_index,
                 python_bin=host_python,
                 timeout_seconds=(
@@ -493,8 +495,16 @@ def _run_single_variant(
         except (OSError, RuntimeError, ValueError) as exc:
             if evaluation_completed:
                 try:
+                    cleanup_deliverables: tuple[str, ...] = ()
+                    try:
+                        cleanup_deliverables = load_task_deliverables(
+                            task_source_dir or evaluator_source_dir
+                        )
+                    except ValueError:
+                        cleanup_deliverables = ()
                     discard_evaluation_artifacts(
-                        task_bundle_dir / f"program_{program_index}"
+                        task_bundle_dir / f"program_{program_index}",
+                        deliverable_paths=cleanup_deliverables,
                     )
                 except OSError as cleanup_error:
                     logger.error(

@@ -21,7 +21,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from src.investigation.program_spec import entrypoint_relpath_from_spec
 from src.investigation.container_gpus import (
@@ -72,11 +72,20 @@ from src.final_evaluation.runner import (
     _reject_legacy_broker_directory,
 )
 
+from .deliverables import (
+    TASK_DELIVERABLES_FILENAME,
+    deliverable_parent_dirs,
+    deliverable_root_names,
+    load_task_deliverables,
+    normalize_deliverable_paths,
+    promoted_deliverables_in_dir,
+)
 from .sandbox_outputs import (
     MAX_SANDBOX_OUTPUT_BYTES,
-    PROMOTABLE_RESULT_PATHS,
     canonicalize_results,
     extract_promotable_frame,
+    promotable_dir_paths,
+    promotable_file_paths,
     validate_promotable_results,
 )
 
@@ -231,6 +240,7 @@ def _evaluate_brokered_search_locked(
     lease: _SandboxLease | None = None,
 ) -> HostEvaluationResult:
     """Evaluate a contracted search candidate across a host-owned broker."""
+    deliverable_paths = contract.evaluators.deliverables
     if contract.candidate.interface != "python_rpc_v1:handle":
         raise ValueError("contracted search requires candidate python_rpc_v1:handle")
     if not _uses_image_managed_runtime(
@@ -402,35 +412,35 @@ def _evaluate_brokered_search_locked(
                         "search evaluator disconnected before receiving candidate responses"
                     )
         except ProcessTimeoutError as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise SandboxEvaluationTimeout(effective_timeout, evaluator_command) from exc
         except ProcessOutputLimitError as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise SandboxEvaluationError(
                 1, evaluator_command, "search evaluator exceeded the output limit"
             ) from exc
         except GpuLeaseTimeout as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise CandidateBrokerInfrastructureError(GPU_ALLOCATION_BUSY_CATEGORY) from exc
         except GpuLeaseQuarantined as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise CandidateBrokerInfrastructureError(
                 GPU_ALLOCATION_QUARANTINED_CATEGORY
             ) from exc
         except GpuLeaseError as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise CandidateBrokerInfrastructureError(GPU_ALLOCATION_INVALID_CATEGORY) from exc
         except CandidateBrokerInfrastructureError:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise
         except CandidateBrokerError as exc:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise SandboxEvaluationError(1, evaluator_command, str(exc)) from exc
         except SandboxEvaluationError:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise
         except BaseException:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise
         try:
             with record_compute_failure(
@@ -441,13 +451,24 @@ def _evaluate_brokered_search_locked(
             ):
                 _validate_search_result_schema(results_dir, contract)
                 canonicalize_results(results_dir, program_dir.name, broker_environment)
-                _validate_staged_results(results_dir, program_dir, broker_environment)
+                _validate_staged_results(
+                    results_dir,
+                    program_dir,
+                    broker_environment,
+                    deliverable_paths=deliverable_paths,
+                )
+                _prune_empty_deliverable_dirs(results_dir, deliverable_paths)
+                promoted_deliverables = promoted_deliverables_in_dir(
+                    results_dir, deliverable_paths
+                )
                 _promote_results(results_dir, program_dir)
                 metrics = _load_mapping(program_dir / "metrics.json")
                 correct_payload = _load_mapping(program_dir / "correct.json")
                 if not metrics or not correct_payload:
                     raise RuntimeError("brokered search produced invalid result artifacts")
                 manifest.update(finished_at=_utc_now(), returncode=0)
+                if promoted_deliverables:
+                    manifest["promoted_deliverables"] = list(promoted_deliverables)
                 from src.investigation.evaluation_evidence import evidence_metadata
                 from src.investigation.evaluation_usage import compute_usage
 
@@ -461,7 +482,7 @@ def _evaluate_brokered_search_locked(
                 )
                 _write_json(manifest_path, manifest)
         except BaseException:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise
     return HostEvaluationResult(
         returncode=0,
@@ -490,7 +511,9 @@ def evaluate_variant_program(
     program_dir = task_bundle_dir / f"program_{program_index}"
     with _sandbox_lease(program_dir) as lease:
         if _recover_stale_sandbox(lease):
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(
+                program_dir, deliverable_paths=_best_effort_task_deliverables(task_source_dir)
+            )
         return _evaluate_variant_program_locked(
             task_bundle_dir=task_bundle_dir,
             evaluator_source_dir=evaluator_source_dir,
@@ -521,6 +544,12 @@ def _evaluate_variant_program_locked(
     task_bundle_dir = task_bundle_dir.resolve()
     evaluator_source_dir = evaluator_source_dir.resolve()
     task_source_dir = task_source_dir.resolve()
+    if (
+        task_source_dir == task_bundle_dir
+        or task_source_dir.is_relative_to(task_bundle_dir)
+        or task_bundle_dir.is_relative_to(task_source_dir)
+    ):
+        raise ValueError("task_source_dir must not overlap task_bundle_dir")
     evaluate_py = evaluator_source_dir / "evaluate.py"
     if not evaluate_py.is_file():
         raise ValueError(f"missing sealed evaluator: {evaluate_py}")
@@ -533,13 +562,24 @@ def _evaluate_variant_program_locked(
     search_contract = None
     contract_path = task_source_dir / TASK_CONTRACT_FILENAME
     if contract_path.is_file():
+        deliverables_manifest = task_source_dir / TASK_DELIVERABLES_FILENAME
+        if deliverables_manifest.exists() or deliverables_manifest.is_symlink():
+            raise ValueError(
+                "contracted tasks must declare deliverables in task_contract.json, "
+                f"not {TASK_DELIVERABLES_FILENAME}"
+            )
         try:
             search_contract = load_task_contract(contract_path)
         except TaskContractError as exc:
             raise ValueError(f"invalid task contract for search evaluation: {exc}") from exc
         timeout_seconds = min(timeout_seconds, search_contract.compute.search.wall_clock_seconds)
+        deliverable_paths = search_contract.evaluators.deliverables
+    else:
+        deliverable_paths = load_task_deliverables(task_source_dir)
 
-    program_dir, entrypoint_rel = _validate_candidate(task_bundle_dir, program_index)
+    program_dir, entrypoint_rel = _validate_candidate(
+        task_bundle_dir, program_index, deliverable_paths=deliverable_paths
+    )
     if search_contract is not None:
         return _evaluate_brokered_search_locked(
             task_source_dir=task_source_dir,
@@ -571,6 +611,7 @@ def _evaluate_variant_program_locked(
             environment=environment or {},
             sandbox_gpus=sandbox_gpus,
             lease=lease,
+            deliverable_paths=deliverable_paths,
         )
         manifest_path = program_dir / "evaluation_manifest.json"
         manifest: dict[str, Any] = {
@@ -593,7 +634,7 @@ def _evaluate_variant_program_locked(
             if create_attempted and not create_completed:
                 cleanup_confirmed = False
             try:
-                discard_evaluation_artifacts(program_dir)
+                discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             finally:
                 if cid_path is not None and cleanup_confirmed:
                     _discard_cid_path(cid_path)
@@ -640,7 +681,7 @@ def _evaluate_variant_program_locked(
         try:
             cleanup_confirmed = _stop_sandbox(process, container_name)
         finally:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         if not cleanup_confirmed:
             raise SandboxTeardownError(
                 f"could not stop timed-out sandbox {container_name}; "
@@ -652,7 +693,7 @@ def _evaluate_variant_program_locked(
         try:
             cleanup_confirmed = _stop_sandbox(process, container_name)
         finally:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         if not cleanup_confirmed:
             raise SandboxTeardownError(
                 f"could not stop interrupted sandbox {container_name}; "
@@ -664,7 +705,7 @@ def _evaluate_variant_program_locked(
         try:
             cleanup_confirmed = _stop_sandbox(process, container_name)
         finally:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         if not cleanup_confirmed:
             raise SandboxTeardownError(
                 f"could not stop failed sandbox {container_name}; "
@@ -680,7 +721,7 @@ def _evaluate_variant_program_locked(
     diagnostic = _decode_sandbox_diagnostic(diagnostic_payload)
     if returncode != 0:
         if not cleanup_confirmed:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
             raise SandboxTeardownError(
                 f"could not stop failed sandbox {container_name}; "
                 f"recovery metadata retained at {cid_path.parent}"
@@ -689,11 +730,19 @@ def _evaluate_variant_program_locked(
             manifest.update(finished_at=_utc_now(), returncode=returncode)
             _write_json(manifest_path, manifest)
         finally:
-            discard_evaluation_artifacts(program_dir)
+            discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         raise SandboxEvaluationError(returncode, command, diagnostic)
     try:
-        extract_promotable_frame(archive_payload, results_dir)
-        _validate_staged_results(results_dir, program_dir, environment or {})
+        extract_promotable_frame(
+            archive_payload, results_dir, deliverable_paths=deliverable_paths
+        )
+        _validate_staged_results(
+            results_dir,
+            program_dir,
+            environment or {},
+            deliverable_paths=deliverable_paths,
+        )
+        promoted_deliverables = promoted_deliverables_in_dir(results_dir, deliverable_paths)
         _promote_results(results_dir, program_dir)
         metrics = _load_mapping(program_dir / "metrics.json")
         correct_payload = _load_mapping(program_dir / "correct.json")
@@ -708,9 +757,11 @@ def _evaluate_variant_program_locked(
                 + (f": {', '.join(missing)}" if missing else "")
             )
         manifest.update(finished_at=_utc_now(), returncode=returncode)
+        if promoted_deliverables:
+            manifest["promoted_deliverables"] = list(promoted_deliverables)
         _write_json(manifest_path, manifest)
     except BaseException:
-        discard_evaluation_artifacts(program_dir)
+        discard_evaluation_artifacts(program_dir, deliverable_paths=deliverable_paths)
         raise
     return HostEvaluationResult(
         returncode=returncode,
@@ -769,6 +820,7 @@ def _sandbox_command(
     environment: Mapping[str, str],
     sandbox_gpus: str | None,
     lease: _SandboxLease,
+    deliverable_paths: Iterable[str] = (),
 ) -> tuple[list[str], list[str], Path, str]:
     venv_dir = python_bin.parent.parent.absolute()
     image_managed_runtime = _uses_image_managed_runtime(
@@ -910,6 +962,8 @@ def _sandbox_command(
             str(os.getgid()),
         )
     )
+    for deliverable in normalize_deliverable_paths(deliverable_paths):
+        command.extend(("--deliverable", deliverable))
     lease.recovery_dir.mkdir(mode=0o700)
     _fsync_directory(lease.recovery_dir.parent)
     cid_path = lease.recovery_dir / "container.cid"
@@ -1084,6 +1138,24 @@ def _external_python_symlink_targets(python_bin: Path) -> tuple[Path, ...]:
     return tuple(targets)
 
 
+def _prune_empty_deliverable_dirs(
+    results_dir: Path, deliverable_paths: Iterable[str]
+) -> None:
+    """Remove empty optional deliverable ancestor directories deepest-first."""
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    for relative in sorted(
+        deliverable_parent_dirs(normalized),
+        key=lambda item: item.count("/"),
+        reverse=True,
+    ):
+        directory = results_dir / relative
+        if directory.is_dir() and not directory.is_symlink():
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+
 def _promote_results(results_dir: Path, program_dir: Path) -> None:
     for source in sorted(results_dir.iterdir(), key=lambda path: path.name):
         destination = program_dir / source.name
@@ -1095,7 +1167,12 @@ def _validate_staged_results(
     results_dir: Path,
     program_dir: Path,
     environment: Mapping[str, str],
+    *,
+    deliverable_paths: Iterable[str] = (),
 ) -> None:
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    allowed_files = promotable_file_paths(normalized)
+    allowed_dirs = promotable_dir_paths(normalized)
     paths = list(results_dir.rglob("*"))
     unsafe = next(
         (path for path in paths if path.is_symlink() or not (path.is_file() or path.is_dir())),
@@ -1106,8 +1183,13 @@ def _validate_staged_results(
     unexpected = []
     for path in paths:
         relative = path.relative_to(results_dir).as_posix()
-        expected_type = path.is_dir() if relative == "analysis" else path.is_file()
-        if relative not in PROMOTABLE_RESULT_PATHS or not expected_type:
+        if relative in allowed_dirs:
+            expected_type = path.is_dir()
+        elif relative in allowed_files:
+            expected_type = path.is_file()
+        else:
+            expected_type = False
+        if not expected_type:
             unexpected.append(relative)
     unexpected.sort()
     if unexpected:
@@ -1125,12 +1207,24 @@ def _validate_staged_results(
     )
     if collision is not None:
         raise RuntimeError(f"sandbox attempted to replace candidate input: {collision}")
-    validate_promotable_results(results_dir, environment, program_dir.name)
+    validate_promotable_results(
+        results_dir, environment, program_dir.name, deliverable_paths=normalized
+    )
 
 
-def discard_evaluation_artifacts(program_dir: Path) -> None:
+def _best_effort_task_deliverables(task_source_dir: Path) -> tuple[str, ...]:
+    try:
+        return load_task_deliverables(task_source_dir)
+    except ValueError:
+        return ()
+
+
+def discard_evaluation_artifacts(
+    program_dir: Path, *, deliverable_paths: Iterable[str] = ()
+) -> None:
     """Descriptor-safely remove all host-owned evaluation outputs."""
-    for artifact in (".harness_results", *_EVALUATOR_ARTIFACTS):
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    for artifact in (".harness_results", *_EVALUATOR_ARTIFACTS, *deliverable_root_names(normalized)):
         remove_path(program_dir, artifact)
 
 
@@ -1341,13 +1435,19 @@ def _stop_sandbox(
     return container_removed and process_stopped
 
 
-def _validate_candidate(task_bundle_dir: Path, program_index: int) -> tuple[Path, str]:
+def _validate_candidate(
+    task_bundle_dir: Path,
+    program_index: int,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> tuple[Path, str]:
     if program_index < 0:
         raise ValueError("program index must be non-negative")
     program_dir = task_bundle_dir / f"program_{program_index}"
     if program_dir.is_symlink() or not program_dir.is_dir():
         raise ValueError(f"missing candidate directory: {program_dir}")
-    for artifact in _EVALUATOR_ARTIFACTS:
+    normalized = normalize_deliverable_paths(deliverable_paths)
+    for artifact in (*_EVALUATOR_ARTIFACTS, *deliverable_root_names(normalized)):
         artifact_path = program_dir / artifact
         if artifact_path.exists() or artifact_path.is_symlink():
             raise ValueError(f"candidate contains evaluator artifact: {artifact_path}")
