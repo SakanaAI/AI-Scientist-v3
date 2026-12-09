@@ -220,6 +220,41 @@ def test_wrapper_validation_timeout_and_canonical_workspace_precedence(tmp_path:
     assert found == failed_log
     assert detail == "401 authentication_error"
 
+    # Claude Code auth failures emit subtype="success" with is_error=True; must not be suppressed
+    auth_failed_log = real_ws / "agent_claude_20261125_184016.log"
+    auth_failed_log.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "error": "authentication_failed",
+                        "is_api_error_message": True,
+                        "message": {"content": [{"type": "text", "text": "Not logged in · Please run /login"}]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": True,
+                        "terminal_reason": "api_error",
+                        "result": "Not logged in · Please run /login",
+                    }
+                ),
+                "--- final message ---",
+                "Not logged in · Please run /login",
+                json.dumps({"usage": {"agent": "claude", "outputTokens": 0}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    detail, found = diagnose_agent_process_failure(f"Logging to: {auth_failed_log}\n", real_ws)
+    assert found == auth_failed_log
+    assert detail == "Not logged in · Please run /login"
+
 
 def test_human_renderer_surfaces_detail_and_agent_log_path_on_process_failures(
     tmp_path: Path,

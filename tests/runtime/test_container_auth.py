@@ -21,6 +21,7 @@ from src.investigation.codex_subscription_auth import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / "src/scripts/lib/container_agent.sh"
+CONCEPT_FIGURE_HELPER = REPO_ROOT / "src/scripts/lib/concept_figure.sh"
 VARIANT_AGENT = REPO_ROOT / "src/scripts/variant_agent.sh"
 CATALOG = REPO_ROOT / "src/agents/pi/models.json"
 DOCKERFILE = REPO_ROOT / "src/docker/agent-cli/Dockerfile"
@@ -316,6 +317,44 @@ def test_variant_agent_preserves_refreshed_oauth_credentials_in_session_home(tmp
     second = subprocess.run(cmd, cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=20)
     assert second.returncode == 0, second.stdout + second.stderr
     assert json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "rotated-in-variant"
+
+
+def test_seed_concept_figure_auth_preserves_refreshed_oauth_and_skips_source_symlinks(
+    tmp_path: Path,
+) -> None:
+    auth_root = tmp_path / "auth"
+    home_dir = tmp_path / "concept-home"
+    home_dir.mkdir()
+    claude_src = auth_root / ".claude/.credentials.json"
+    claude_src.parent.mkdir(parents=True)
+    claude_src.write_text('{"claudeAiOauth":{"refreshToken":"initial"}}\n', encoding="utf-8")
+    os.utime(claude_src, (1_700_000_000, 1_700_000_000))
+    linked_secret = tmp_path / "linked.json"
+    linked_secret.write_text('{"token":"should-not-copy"}\n', encoding="utf-8")
+    (auth_root / ".claude/auth.json").symlink_to(linked_secret)
+
+    seed_cmd = (
+        f"source {q(str(CONCEPT_FIGURE_HELPER))}\n"
+        f"seed_concept_figure_auth claude {q(str(auth_root))} {q(str(home_dir))}\n"
+    )
+    _ok(seed_cmd)
+    claude_dst = home_dir / ".claude/.credentials.json"
+    assert json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "initial"
+    assert claude_dst.stat().st_mode & 0o777 == 0o600
+    assert (home_dir / ".claude").stat().st_mode & 0o777 == 0o700
+    assert not (home_dir / ".claude/auth.json").exists()
+
+    # preserve rotated credentials when container copy is newer
+    claude_dst.write_text('{"claudeAiOauth":{"refreshToken":"rotated-in-concept"}}\n', encoding="utf-8")
+    os.utime(claude_dst, (1_700_000_100, 1_700_000_100))
+    _ok(seed_cmd)
+    assert json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "rotated-in-concept"
+
+    # refresh when host re-authenticates with a newer mtime
+    claude_src.write_text('{"claudeAiOauth":{"refreshToken":"host-relogin"}}\n', encoding="utf-8")
+    os.utime(claude_src, (1_700_000_200, 1_700_000_200))
+    _ok(seed_cmd)
+    assert json.loads(claude_dst.read_text(encoding="utf-8"))["claudeAiOauth"]["refreshToken"] == "host-relogin"
 
 
 def test_subscription_seed_bridges_codex_auth_and_pi_home_receives_versioned_catalog(tmp_path: Path) -> None:

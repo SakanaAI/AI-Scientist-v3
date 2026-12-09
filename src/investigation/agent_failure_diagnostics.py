@@ -249,6 +249,12 @@ def _last_result_succeeded(text: str) -> bool:
         if str(parsed.get("type") or "").strip().lower() != "result":
             continue
         subtype = str(parsed.get("subtype") or "").strip().lower()
+        if (
+            parsed.get("is_error") is True
+            or parsed.get("error") not in (None, "", False)
+            or subtype.startswith("error")
+        ):
+            return False
         return parsed.get("is_error") is False or subtype == "success"
     return False
 

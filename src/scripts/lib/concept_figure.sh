@@ -465,20 +465,28 @@ seed_concept_figure_auth() {
   local agent="$1"
   local auth_root="$2"
   local home_dir="$3"
-  local rel source destination
-  mkdir -p "$home_dir/$(agent_config_rel_dir "$agent")" || return 1
+  local rel source policy config_dir
+  local staging_script="$CONCEPT_FIGURE_LIB_DIR/../../investigation/safe_staging.py"
+  local python_bin="${AGENT_PYTHON_BIN:-${PYTHON_BIN:-python3}}"
+  config_dir="$(agent_config_rel_dir "$agent")" || return 1
+  "$python_bin" "$staging_script" ensure-directory \
+    "$home_dir" "$config_dir" --mode 700 || return 1
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     source="$auth_root/$rel"
     [ -f "$source" ] && [ ! -L "$source" ] || continue
-    destination="$home_dir/$rel"
-    mkdir -p "$(dirname "$destination")" || return 1
-    cp "$source" "$destination" || return 1
-    chmod 600 "$destination" || return 1
+    policy="replace"
+    case "$agent:$rel" in
+      claude:.claude/.credentials.json|claude:.claude/auth.json|codex:.codex/auth.json)
+        policy="preserve_newer_nonempty"
+        ;;
+    esac
+    "$python_bin" "$staging_script" seed-auth-file \
+      "$home_dir" "$rel" "$source" --policy "$policy" || return 1
   done < <(concept_figure_auth_paths "$agent")
 
   if [ "$agent" = "codex" ] && [ -n "${AGENT_PROFILE:-}" ]; then
-    "${AGENT_PYTHON_BIN:-python3}" "$CONCEPT_FIGURE_LIB_DIR/stage_codex_profile.py" \
+    "$python_bin" "$CONCEPT_FIGURE_LIB_DIR/stage_codex_profile.py" \
       "$auth_root/.codex" "$home_dir/.codex" "$AGENT_PROFILE" || return 1
   fi
 }
