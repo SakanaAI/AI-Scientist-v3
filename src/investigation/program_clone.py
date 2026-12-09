@@ -186,16 +186,54 @@ def _matches_any(patterns: tuple[str, ...], relpath: str) -> bool:
     return False
 
 
+_SAFE_DELIVERABLE_ROOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_MAX_MANIFEST_DELIVERABLES = 64
+_CANDIDATE_PROTECTED_ROOTS = frozenset({"src", PROGRAM_SPEC_FILENAME})
+
+
+def _manifest_deliverable_roots(src_dir: Path) -> set[str]:
+    """Return validated top-level deliverable roots recorded in src_dir/evaluation_manifest.json."""
+    manifest_path = src_dir / "evaluation_manifest.json"
+    try:
+        manifest = _read_regular_json(manifest_path)
+    except ValueError:
+        return set()
+    raw = manifest.get("promoted_deliverables")
+    if not isinstance(raw, list) or len(raw) > _MAX_MANIFEST_DELIVERABLES:
+        return set()
+    roots: set[str] = set()
+    for item in raw:
+        if (
+            not isinstance(item, str)
+            or not item
+            or not item.isascii()
+            or "\\" in item
+            or item.startswith("/")
+        ):
+            continue
+        root = item.split("/", 1)[0]
+        if (
+            _SAFE_DELIVERABLE_ROOT.fullmatch(root) is not None
+            and root not in _CANDIDATE_PROTECTED_ROOTS
+            and root not in _NONOVERRIDABLE_EXCLUDES
+        ):
+            roots.add(root)
+    return roots
+
+
 def _should_copy(
     *,
     relpath: str,
     include: tuple[str, ...],
     exclude: tuple[str, ...],
+    extra_excludes: frozenset[str] = frozenset(),
 ) -> bool:
     # Non-overridable excludes only apply at program root (exact relpath).
     root_name = relpath.split("/", 1)[0]
-    if root_name in _NONOVERRIDABLE_EXCLUDES or root_name.startswith(
-        ".evaluation_stage_"
+    if (
+        root_name in _NONOVERRIDABLE_EXCLUDES
+        or root_name in extra_excludes
+        or root_name.startswith(".evaluation_stage_")
     ):
         return False
     if include and _matches_any(include, relpath):
@@ -210,12 +248,15 @@ def _should_copy_dir(
     relpath: str,
     include: tuple[str, ...],
     exclude: tuple[str, ...],
+    extra_excludes: frozenset[str] = frozenset(),
 ) -> bool:
     # Allow directory-oriented patterns like `node_modules/**` to match `node_modules/`.
     relpath_dir = f"{relpath}/"
     root_name = relpath.split("/", 1)[0]
-    if root_name in _NONOVERRIDABLE_EXCLUDES or root_name.startswith(
-        ".evaluation_stage_"
+    if (
+        root_name in _NONOVERRIDABLE_EXCLUDES
+        or root_name in extra_excludes
+        or root_name.startswith(".evaluation_stage_")
     ):
         return False
     if include and (_matches_any(include, relpath) or _matches_any(include, relpath_dir)):
@@ -244,6 +285,7 @@ def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
 
     exclude = spec.copy.exclude
     include = spec.copy.include
+    extra_excludes = frozenset(_manifest_deliverable_roots(src_dir))
 
     # Walk and copy deterministically. Prune common huge excluded dirs when includes are empty.
     followlinks = False
@@ -259,7 +301,12 @@ def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
             if not src_path.is_symlink():
                 continue
             relpath = f"{rel_root}/{dirname}".lstrip("/")
-            if not _should_copy_dir(relpath=relpath, include=include, exclude=exclude):
+            if not _should_copy_dir(
+                relpath=relpath,
+                include=include,
+                exclude=exclude,
+                extra_excludes=extra_excludes,
+            ):
                 dirnames.remove(dirname)
                 continue
             dst_path = dst_dir / relpath
@@ -268,17 +315,20 @@ def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
             dst_path.symlink_to(link_target, target_is_directory=True)
             dirnames.remove(dirname)
 
-        if not include:
-            pruned: list[str] = []
-            for dirname in list(dirnames):
-                candidate_rel = f"{rel_root}/{dirname}".lstrip("/")
-                # If directory is excluded, prune traversal.
-                if _matches_any(exclude, f"{candidate_rel}/") or _matches_any(exclude, candidate_rel):
-                    dirnames.remove(dirname)
-                    pruned.append(dirname)
-            if pruned:
-                # Keep deterministic ordering after pruning.
-                dirnames.sort()
+        for dirname in list(dirnames):
+            candidate_rel = f"{rel_root}/{dirname}".lstrip("/")
+            root_name = candidate_rel.split("/", 1)[0]
+            if (
+                root_name in _NONOVERRIDABLE_EXCLUDES
+                or root_name in extra_excludes
+                or root_name.startswith(".evaluation_stage_")
+            ):
+                dirnames.remove(dirname)
+                continue
+            if not include and (
+                _matches_any(exclude, f"{candidate_rel}/") or _matches_any(exclude, candidate_rel)
+            ):
+                dirnames.remove(dirname)
 
         dirnames.sort()
         filenames.sort()
@@ -287,7 +337,12 @@ def clone_program_dir(*, src_dir: Path, dst_dir: Path) -> None:
             src_path = root_path / filename
             relpath = f"{rel_root}/{filename}".lstrip("/")
 
-            if not _should_copy(relpath=relpath, include=include, exclude=exclude):
+            if not _should_copy(
+                relpath=relpath,
+                include=include,
+                exclude=exclude,
+                extra_excludes=extra_excludes,
+            ):
                 continue
 
             dst_path = dst_dir / relpath

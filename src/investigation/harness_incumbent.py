@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .files import read_json, resolve_path
-from .program_clone import _NONOVERRIDABLE_EXCLUDES
+from .program_clone import _NONOVERRIDABLE_EXCLUDES, _manifest_deliverable_roots
 from .program_spec import entrypoint_relpath_from_spec
 
 _MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -33,11 +33,14 @@ _SOURCE_OMITTED_DIRS = frozenset({"__pycache__"})
 
 def _program_source_records(program_dir: Path) -> dict[str, str] | None:
     """Digest every source file under *program_dir*; ``None`` if the tree has symlinks."""
+    deliverable_roots = _manifest_deliverable_roots(program_dir)
     records: dict[str, str] = {}
     for path in sorted(program_dir.rglob("*")):
         relative = path.relative_to(program_dir)
-        if relative.parts[0] in _NONOVERRIDABLE_EXCLUDES or any(
-            part in _SOURCE_OMITTED_DIRS for part in relative.parts
+        if (
+            relative.parts[0] in _NONOVERRIDABLE_EXCLUDES
+            or relative.parts[0] in deliverable_roots
+            or any(part in _SOURCE_OMITTED_DIRS for part in relative.parts)
         ):
             continue
         if path.is_symlink():

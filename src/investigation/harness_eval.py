@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +26,13 @@ from .rubric_checks import (
     candidate_source_tokens,
     missing_source_patterns,
     rubric_metric_check,
+)
+
+from src.variants_pipeline.deliverables import (
+    deliverable_root_names,
+    load_task_deliverables,
+    normalize_deliverable_paths,
+    promoted_deliverables_in_dir,
 )
 
 EVALUATOR_ARTIFACTS = (
@@ -203,7 +210,11 @@ def _append_memory(
         handle.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
-def _ensure_agent_only_created_program_1(experiment_dir: Path) -> Path:
+def _ensure_agent_only_created_program_1(
+    experiment_dir: Path,
+    *,
+    deliverable_paths: Iterable[str] = (),
+) -> Path:
     program_1 = experiment_dir / "program_1"
     if program_1.is_symlink() or not program_1.is_dir():
         raise SystemExit("Harness-evaluated attempt requires agent-created program_1")
@@ -217,7 +228,8 @@ def _ensure_agent_only_created_program_1(experiment_dir: Path) -> Path:
                 f"{child.name}"
             )
 
-    for artifact in EVALUATOR_ARTIFACTS:
+    normalized_deliverables = normalize_deliverable_paths(deliverable_paths)
+    for artifact in (*EVALUATOR_ARTIFACTS, *deliverable_root_names(normalized_deliverables)):
         path = program_1 / artifact
         if path.exists() or path.is_symlink():
             raise SystemExit(f"agent-created evaluator artifact is forbidden: {path}")
@@ -363,6 +375,7 @@ def run_harness_evaluation(
     global_memory_jsonl: Path,
     timeout_seconds: int,
     sealed_config: SealedHarnessConfig | None = None,
+    task_source_dir: Path | None = None,
     environment: Mapping[str, str] = os.environ,
     gpu_evaluation: bool = False,
     task_failure_fd: int | None = None,
@@ -372,7 +385,24 @@ def run_harness_evaluation(
     if not evaluate_py.is_file():
         raise SystemExit(f"Missing evaluator: {evaluate_py}")
 
-    entrypoint = _ensure_agent_only_created_program_1(experiment_dir)
+    deliverable_source: Path | None = None
+    if sealed_config is not None:
+        deliverable_source = sealed_config.task_source_dir
+    elif task_source_dir is not None:
+        deliverable_source = task_source_dir
+    elif environment.get("TASK_SOURCE_DIR"):
+        deliverable_source = Path(environment["TASK_SOURCE_DIR"])
+    if deliverable_source is not None:
+        try:
+            deliverable_paths = load_task_deliverables(deliverable_source)
+        except ValueError as exc:
+            raise SystemExit(f"Invalid task deliverables declaration: {exc}") from exc
+    else:
+        deliverable_paths = ()
+
+    entrypoint = _ensure_agent_only_created_program_1(
+        experiment_dir, deliverable_paths=deliverable_paths
+    )
     program_dir = experiment_dir / "program_1"
     target_rubrics = _target_rubrics(rubrics_path)
     candidate_tokens = candidate_source_tokens(_read_candidate_sources(program_dir))
@@ -406,6 +436,7 @@ def run_harness_evaluation(
                 environment,
                 gpu_evaluation=gpu_evaluation,
             ),
+            deliverable_paths=deliverable_paths,
         )
 
     missing_artifacts = [
@@ -499,6 +530,7 @@ def _run_direct_evaluation(
     python_bin: str,
     timeout_seconds: int,
     environment: Mapping[str, str],
+    deliverable_paths: Iterable[str] = (),
 ) -> int:
     """Run the evaluator on the host in its own session and leave no descendant behind.
 
@@ -545,6 +577,10 @@ def _run_direct_evaluation(
         raise SystemExit(128 + run.signum)
     assert run.returncode is not None
     manifest.update(finished_at=_utc_now(), exit_code=run.returncode)
+    if run.returncode == 0 and deliverable_paths:
+        promoted = promoted_deliverables_in_dir(program_dir, deliverable_paths)
+        if promoted:
+            manifest["promoted_deliverables"] = list(promoted)
     _write_json(manifest_path, manifest)
     return run.returncode
 
@@ -580,6 +616,10 @@ def bootstrap_native_incumbent(
     for staged in _NATIVE_EVALUATOR_FILES:  # what run.sh stages into an attempt's experiment dir
         if (task_dir / staged).is_file():
             shutil.copyfile(task_dir / staged, experiment_dir / staged)
+    try:
+        deliverable_paths = load_task_deliverables(task_dir)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid task deliverables declaration: {exc}") from exc
     return _run_direct_evaluation(
         experiment_dir=experiment_dir,
         evaluate_py=evaluate_py,
@@ -592,6 +632,7 @@ def bootstrap_native_incumbent(
         environment=_native_evaluation_environment(
             {**environment, "TASK_SOURCE_DIR": str(task_dir)}, gpu_evaluation=gpu_evaluation
         ),
+        deliverable_paths=deliverable_paths,
     )
 
 

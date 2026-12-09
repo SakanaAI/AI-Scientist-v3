@@ -13,7 +13,7 @@ from typing import Any
 
 from src.investigation.files import evaluation_results_complete
 from src.investigation.pinned_files import absolute_path, read_regular_at
-from src.investigation.program_clone import _NONOVERRIDABLE_EXCLUDES
+from src.investigation.program_clone import _NONOVERRIDABLE_EXCLUDES, _manifest_deliverable_roots
 from src.investigation.program_spec import entrypoint_relpath_from_spec
 
 from .downstream_publication import publish_frozen_program_at, publish_selection_manifest_at
@@ -48,6 +48,11 @@ def _json(path: Path) -> dict[str, Any]:
 
 def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def _code_excludes(source: Path) -> tuple[str, ...]:
+    extra = tuple(f"/{root}" for root in sorted(_manifest_deliverable_roots(source)))
+    return _CODE_EXCLUDES + extra
 
 
 def _tree_digest(path: Path, *, excludes: tuple[str, ...] = ()) -> str:
@@ -201,7 +206,7 @@ def _new_selection(root: Path) -> dict[str, Any] | None:
         "schema_version": 1, "investigation_outcome": "completed_no_winner", **chosen,
         "correct": True,
         "program_dir": str(root.parent / "downstream/program"),
-        "program_tree_sha256": _tree_digest(source, excludes=_CODE_EXCLUDES),
+        "program_tree_sha256": _tree_digest(source, excludes=_code_excludes(source)),
         "baseline_score": _score(manifest.get("combined_score")),
         "baseline_program_dir": baseline["source_program_dir"] if baseline else None,
         "baseline_tree_sha256": baseline["source_tree_sha256"] if baseline else None,
@@ -230,7 +235,7 @@ def _validate(root: Path, selection: dict[str, Any]) -> None:
         raise ValueError("stale downstream selection: source evidence changed")
     if _tree_digest(frozen) != selection.get("program_tree_sha256"):
         raise ValueError("stale downstream selection: snapshot changed")
-    if _tree_digest(source, excludes=_CODE_EXCLUDES) != selection.get("program_tree_sha256"):
+    if _tree_digest(source, excludes=_code_excludes(source)) != selection.get("program_tree_sha256"):
         raise ValueError("stale downstream selection: source program changed")
     if entrypoint_relpath_from_spec(frozen) != selection.get("entrypoint_path"):
         raise ValueError("stale downstream selection: entrypoint mismatch")
@@ -299,12 +304,13 @@ def prepare_downstream_selection(investigation_dir: Path) -> dict[str, Any] | No
         with ensure_directory(destination, role="downstream snapshot parent") as destination_fd:
             with tempfile.TemporaryDirectory(prefix=".selection-", dir=destination) as temporary:
                 staging = Path(temporary)
+                source_excludes = _code_excludes(source)
                 with open_directory(source, role="downstream program") as source_fd:
                     with open_directory(staging, role="downstream staging") as staging_fd:
                         copy_task_tree_at(source_fd, staging_fd, relative_dir=Path(),
-                                          ignore_patterns=_CODE_EXCLUDES)
+                                          ignore_patterns=source_excludes)
                         verify_copied_task_tree(source_fd, staging_fd,
-                                                ignore_patterns=_CODE_EXCLUDES)
+                                                ignore_patterns=source_excludes)
                 if _tree_digest(staging) != selection["program_tree_sha256"]:
                     raise ValueError("downstream program changed while freezing")
                 binding = _binding(root)
