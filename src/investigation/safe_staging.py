@@ -7,12 +7,14 @@ import secrets
 import stat
 import sys
 from pathlib import Path, PurePath
-from typing import NoReturn
+from typing import Literal, NoReturn
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_STAGED_FILE_BYTES = 64 * 1024 * 1024
 _ALLOWED_FILE_MODES = {0o600, 0o644}
+_ALLOWED_DIR_MODES = {0o700, 0o755}
+AuthSeedPolicy = Literal["replace", "preserve_newer_nonempty"]
 
 
 def _relative_parts(relative_path: str | os.PathLike[str]) -> tuple[str, ...]:
@@ -36,13 +38,16 @@ def _open_absolute_directory(path: str | os.PathLike[str]) -> int:
     return descriptor
 
 
-def _open_or_create_directory(parent_fd: int, name: str) -> int:
+def _open_or_create_directory(parent_fd: int, name: str, *, dir_mode: int = 0o755) -> int:
     for _ in range(20):
         try:
-            return os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+            child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+            if dir_mode == 0o700:
+                os.fchmod(child_fd, 0o700)
+            return child_fd
         except FileNotFoundError:
             try:
-                os.mkdir(name, mode=0o755, dir_fd=parent_fd)
+                os.mkdir(name, mode=dir_mode, dir_fd=parent_fd)
             except FileExistsError:
                 continue
         except OSError as error:
@@ -58,11 +63,13 @@ def _open_or_create_directory(parent_fd: int, name: str) -> int:
     raise RuntimeError(f"staging ancestor changed too frequently: {name}")
 
 
-def _open_parent(workspace_fd: int, parts: tuple[str, ...]) -> tuple[int, str]:
+def _open_parent(
+    workspace_fd: int, parts: tuple[str, ...], *, dir_mode: int = 0o755
+) -> tuple[int, str]:
     parent_fd = os.dup(workspace_fd)
     try:
         for part in parts[:-1]:
-            next_fd = _open_or_create_directory(parent_fd, part)
+            next_fd = _open_or_create_directory(parent_fd, part, dir_mode=dir_mode)
             os.close(parent_fd)
             parent_fd = next_fd
     except BaseException:
@@ -221,18 +228,99 @@ def atomic_refresh_file(
 def ensure_directory(
     workspace: str | os.PathLike[str],
     relative_path: str | os.PathLike[str],
+    *,
+    mode: int = 0o755,
 ) -> None:
+    if mode not in _ALLOWED_DIR_MODES:
+        raise ValueError(f"unsupported staged directory mode: {mode:o}")
     workspace_fd = _open_absolute_directory(workspace)
     parent_fd = -1
     child_fd = -1
     try:
-        parent_fd, name = _open_parent(workspace_fd, _relative_parts(relative_path))
-        child_fd = _open_or_create_directory(parent_fd, name)
+        if mode == 0o700:
+            os.fchmod(workspace_fd, 0o700)
+        parent_fd, name = _open_parent(workspace_fd, _relative_parts(relative_path), dir_mode=mode)
+        child_fd = _open_or_create_directory(parent_fd, name, dir_mode=mode)
     finally:
         if child_fd >= 0:
             os.close(child_fd)
         if parent_fd >= 0:
             os.close(parent_fd)
+        os.close(workspace_fd)
+
+
+def seed_auth_file(
+    workspace: str | os.PathLike[str],
+    relative_path: str | os.PathLike[str],
+    source: str | os.PathLike[str],
+    *,
+    policy: AuthSeedPolicy = "replace",
+    maximum_bytes: int = 1024 * 1024,
+    mode: int = 0o600,
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically seed one auth file with O_NOFOLLOW traversal and optional refresh preservation."""
+    if policy not in {"replace", "preserve_newer_nonempty"}:
+        raise ValueError(f"unsupported auth seed policy: {policy}")
+    if not 0 < maximum_bytes <= _MAX_STAGED_FILE_BYTES:
+        raise ValueError(f"copy size limit must be within 1..{_MAX_STAGED_FILE_BYTES}")
+    if mode not in _ALLOWED_FILE_MODES or dir_mode not in _ALLOWED_DIR_MODES:
+        raise ValueError("unsupported auth staging permissions")
+    source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        src_meta = os.fstat(source_fd)
+        if not stat.S_ISREG(src_meta.st_mode):
+            raise ValueError(f"staging source is not a regular file: {source}")
+        content = _read_up_to(source_fd, maximum_bytes)
+        src_times = (src_meta.st_atime_ns, src_meta.st_mtime_ns)
+    finally:
+        os.close(source_fd)
+
+    workspace_fd = _open_absolute_directory(workspace)
+    parent_fd = -1
+    temporary = f".host-staging-new-{secrets.token_hex(12)}"
+    try:
+        if dir_mode == 0o700:
+            os.fchmod(workspace_fd, 0o700)
+        parent_fd, destination = _open_parent(
+            workspace_fd, _relative_parts(relative_path), dir_mode=dir_mode
+        )
+        if policy == "preserve_newer_nonempty":
+            try:
+                existing_fd = os.open(
+                    destination,
+                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+                    dir_fd=parent_fd,
+                )
+            except OSError:
+                existing_fd = -1
+            if existing_fd >= 0:
+                try:
+                    dst_meta = os.fstat(existing_fd)
+                    if (
+                        stat.S_ISREG(dst_meta.st_mode)
+                        and dst_meta.st_size > 0
+                        and dst_meta.st_mtime_ns >= src_times[1]
+                    ):
+                        os.fchmod(existing_fd, mode)
+                        return
+                finally:
+                    os.close(existing_fd)
+        file_fd = os.open(temporary, _FILE_FLAGS, mode, dir_fd=parent_fd)
+        try:
+            os.fchmod(file_fd, mode)
+            _write_all(file_fd, content)
+            os.fsync(file_fd)
+            os.utime(file_fd, ns=src_times)
+        finally:
+            os.close(file_fd)
+        _publish(parent_fd, temporary, destination)
+    finally:
+        if parent_fd >= 0:
+            try:
+                _remove_entry(parent_fd, temporary)
+            finally:
+                os.close(parent_fd)
         os.close(workspace_fd)
 
 
@@ -278,7 +366,14 @@ def read_text(
     return content.decode("utf-8")
 
 
-def _copy_tree(source: Path, destination_fd: int, *, allow_source_symlinks: bool) -> None:
+def _copy_tree(
+    source: Path,
+    destination_fd: int,
+    *,
+    allow_source_symlinks: bool,
+    dir_mode: int | None = None,
+    file_mode: int | None = None,
+) -> None:
     for child in source.iterdir():
         metadata = child.lstat()
         if stat.S_ISLNK(metadata.st_mode):
@@ -287,24 +382,32 @@ def _copy_tree(source: Path, destination_fd: int, *, allow_source_symlinks: bool
             os.symlink(os.readlink(child), child.name, dir_fd=destination_fd)
             continue
         if stat.S_ISDIR(metadata.st_mode):
-            os.mkdir(child.name, stat.S_IMODE(metadata.st_mode), dir_fd=destination_fd)
+            mode = dir_mode if dir_mode is not None else stat.S_IMODE(metadata.st_mode)
+            os.mkdir(child.name, mode, dir_fd=destination_fd)
             child_fd = os.open(child.name, _DIRECTORY_FLAGS, dir_fd=destination_fd)
             try:
+                if dir_mode is not None:
+                    os.fchmod(child_fd, dir_mode)
                 _copy_tree(
                     child,
                     child_fd,
                     allow_source_symlinks=allow_source_symlinks,
+                    dir_mode=dir_mode,
+                    file_mode=file_mode,
                 )
             finally:
                 os.close(child_fd)
         elif stat.S_ISREG(metadata.st_mode):
+            mode = file_mode if file_mode is not None else stat.S_IMODE(metadata.st_mode)
             target_fd = os.open(
                 child.name,
                 _FILE_FLAGS,
-                stat.S_IMODE(metadata.st_mode),
+                mode,
                 dir_fd=destination_fd,
             )
             try:
+                if file_mode is not None:
+                    os.fchmod(target_fd, file_mode)
                 with child.open("rb") as source_file:
                     while chunk := source_file.read(1024 * 1024):
                         _write_all(target_fd, chunk)
@@ -320,7 +423,13 @@ def atomic_copy_tree(
     source: str | os.PathLike[str],
     *,
     allow_source_symlinks: bool = False,
+    dir_mode: int | None = None,
+    file_mode: int | None = None,
 ) -> None:
+    if dir_mode is not None and dir_mode not in _ALLOWED_DIR_MODES:
+        raise ValueError(f"unsupported staged directory mode: {dir_mode:o}")
+    if file_mode is not None and file_mode not in _ALLOWED_FILE_MODES:
+        raise ValueError(f"unsupported staged file mode: {file_mode:o}")
     source_path = Path(source)
     if source_path.is_symlink():
         if not allow_source_symlinks:
@@ -331,15 +440,24 @@ def atomic_copy_tree(
     workspace_fd = _open_absolute_directory(workspace)
     parent_fd = -1
     temporary = f".host-staging-new-{secrets.token_hex(12)}"
+    effective_dir_mode = dir_mode if dir_mode is not None else 0o755
     try:
-        parent_fd, destination = _open_parent(workspace_fd, _relative_parts(relative_path))
-        os.mkdir(temporary, mode=0o755, dir_fd=parent_fd)
+        if effective_dir_mode == 0o700:
+            os.fchmod(workspace_fd, 0o700)
+        parent_fd, destination = _open_parent(
+            workspace_fd, _relative_parts(relative_path), dir_mode=effective_dir_mode
+        )
+        os.mkdir(temporary, mode=effective_dir_mode, dir_fd=parent_fd)
         temporary_fd = os.open(temporary, _DIRECTORY_FLAGS, dir_fd=parent_fd)
         try:
+            if dir_mode is not None:
+                os.fchmod(temporary_fd, dir_mode)
             _copy_tree(
                 source_path,
                 temporary_fd,
                 allow_source_symlinks=allow_source_symlinks,
+                dir_mode=dir_mode,
+                file_mode=file_mode,
             )
         finally:
             os.close(temporary_fd)
@@ -379,6 +497,8 @@ def _parse_args() -> argparse.Namespace:
     for operation in (
         "copy-file",
         "copy-tree",
+        "seed-auth-file",
+        "seed-auth-tree",
         "write",
         "read",
         "refresh-file",
@@ -388,12 +508,23 @@ def _parse_args() -> argparse.Namespace:
         subparser = subparsers.add_parser(operation)
         subparser.add_argument("workspace")
         subparser.add_argument("destination")
-        if operation in {"copy-file", "copy-tree"}:
+        if operation in {"copy-file", "copy-tree", "seed-auth-file", "seed-auth-tree"}:
             subparser.add_argument("source")
+        if operation in {"copy-file", "copy-tree"}:
             subparser.add_argument("--allow-source-symlinks", action="store_true")
         if operation == "copy-file":
             subparser.add_argument("--maximum-bytes", type=int, default=_MAX_STAGED_FILE_BYTES)
             subparser.add_argument("--mode", type=lambda value: int(value, 8), default=0o644)
+        elif operation == "seed-auth-file":
+            subparser.add_argument(
+                "--policy",
+                choices=("replace", "preserve_newer_nonempty"),
+                default="replace",
+            )
+            subparser.add_argument("--maximum-bytes", type=int, default=1024 * 1024)
+            subparser.add_argument("--mode", type=lambda value: int(value, 8), default=0o600)
+        elif operation == "ensure-directory":
+            subparser.add_argument("--mode", type=lambda value: int(value, 8), default=0o755)
         elif operation == "write":
             subparser.add_argument("content")
     execute = subparsers.add_parser("exec-log")
@@ -421,6 +552,24 @@ def main() -> None:
             arguments.source,
             allow_source_symlinks=arguments.allow_source_symlinks,
         )
+    elif arguments.operation == "seed-auth-file":
+        seed_auth_file(
+            arguments.workspace,
+            arguments.destination,
+            arguments.source,
+            policy=arguments.policy,
+            maximum_bytes=arguments.maximum_bytes,
+            mode=arguments.mode,
+        )
+    elif arguments.operation == "seed-auth-tree":
+        atomic_copy_tree(
+            arguments.workspace,
+            arguments.destination,
+            arguments.source,
+            allow_source_symlinks=True,
+            dir_mode=0o700,
+            file_mode=0o600,
+        )
     elif arguments.operation == "write":
         atomic_write_bytes(arguments.workspace, arguments.destination, arguments.content.encode())
     elif arguments.operation == "read":
@@ -428,7 +577,7 @@ def main() -> None:
     elif arguments.operation == "refresh-file":
         atomic_refresh_file(arguments.workspace, arguments.destination)
     elif arguments.operation == "ensure-directory":
-        ensure_directory(arguments.workspace, arguments.destination)
+        ensure_directory(arguments.workspace, arguments.destination, mode=arguments.mode)
     elif arguments.operation == "remove-path":
         remove_path(arguments.workspace, arguments.destination)
     else:
