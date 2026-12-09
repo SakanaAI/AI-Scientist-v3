@@ -13,6 +13,7 @@ from src.investigation.agent_prompt import stage_agent_prompt
 from src.investigation.script_runners import _execute_script_command
 
 from .models import (
+    ANALYSIS_ID_PATTERN,
     AnalysisCandidate,
     is_valid_analysis_id,
     normalize_expected_outputs,
@@ -234,10 +235,21 @@ def _parse_posthoc_bundle(raw: dict[str, Any]) -> tuple[str, list[AnalysisCandid
     for entry in raw.get("analyses", []):
         if not isinstance(entry, dict):
             continue
+        analysis_id = entry.get("id", entry.get("analysis_id"))
+        if analysis_id is None:
+            logger.warning(
+                "Skipping malformed analysis candidate: missing 'id' field (title=%r)",
+                entry.get("title"),
+            )
+            continue
+        if not isinstance(analysis_id, str) or not is_valid_analysis_id(analysis_id):
+            logger.warning(
+                "Skipping malformed analysis candidate: invalid id %r (must match %s)",
+                analysis_id,
+                ANALYSIS_ID_PATTERN,
+            )
+            continue
         try:
-            analysis_id = entry.get("id", entry.get("analysis_id"))
-            if not isinstance(analysis_id, str) or not is_valid_analysis_id(analysis_id):
-                raise KeyError("id")
             candidate = AnalysisCandidate(
                 analysis_id=analysis_id,
                 title=str(entry["title"]),
@@ -252,7 +264,11 @@ def _parse_posthoc_bundle(raw: dict[str, Any]) -> tuple[str, list[AnalysisCandid
                 expected_outputs=normalize_expected_outputs(entry.get("expected_outputs", [])),
             )
         except KeyError as exc:
-            logger.warning("Skipping malformed analysis candidate: %s", exc)
+            logger.warning(
+                "Skipping malformed analysis candidate %r: missing required field %s",
+                analysis_id,
+                exc,
+            )
             continue
         candidates.append(candidate)
 
@@ -267,7 +283,7 @@ Write `posthoc_bundle.json` with this schema:
   "summary": "<short summary>",
   "analyses": [
     {
-      "id": "string",
+      "id": "lowercase_snake_case_id",
       "title": "string",
       "family": "string",
       "hypothesis": "string",
@@ -289,6 +305,7 @@ This standalone post-hoc pipeline is analysis-only:
 - do not propose ablations, retraining, fine-tuning, perturbation sweeps, or evaluator reruns
 - every candidate must use existing artifacts only, such as checkpoints, logs, metrics, predictions, and saved manifests
 - set `requires_retrain` to `false` for every accepted candidate
+- every `id` must be a lowercase `snake_case` identifier matching `^[a-z0-9][a-z0-9_-]{0,127}$` (used as the analysis directory name; no uppercase letters, spaces, or path separators)
 - every `expected_outputs` entry must be a safe relative file path, never a prose description
 Zero candidates is allowed.
 
