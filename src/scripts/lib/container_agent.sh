@@ -3,7 +3,7 @@
 set -euo pipefail
 
 AGENT_INNER_CMD=()
-HEADLESS_NPX_SPEC="git+https://github.com/RobertTLange/headless-cli.git#93cd9b06b85f848af1308c41e018991b33907c5e"
+HEADLESS_NPX_SPEC="git+https://github.com/RobertTLange/headless-cli.git#733bf647f37f94abff2acb45ec5cb86331f28177"
 case "${BASH_SOURCE[0]}" in
   */*) container_agent_lib_source_dir="${BASH_SOURCE[0]%/*}" ;;
   *) container_agent_lib_source_dir="." ;;
@@ -174,7 +174,7 @@ agent_provider_allowed_env_keys() {
   local allowed_keys=""
   case "$agent" in
     claude)
-      allowed_keys="HEADLESS_BILLING ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_BEARER_TOKEN_BEDROCK AWS_REGION AWS_DEFAULT_REGION AWS_REGION_NAME CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK"
+      allowed_keys="HEADLESS_BILLING HEADLESS_CLAUDE_AUTH ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_BEARER_TOKEN_BEDROCK AWS_REGION AWS_DEFAULT_REGION AWS_REGION_NAME CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK"
       ;;
     codex)
       allowed_keys="HEADLESS_BILLING HEADLESS_CAPACITY_RETRIES CODEX_API_KEY OPENAI_API_KEY"
@@ -1215,6 +1215,9 @@ ensure_agent_session_container() {
   if [ "$agent" = "cursor" ]; then
     docker_cmd+=(-e CURSOR_CLI_BIN=/home/agent/.local/bin/agent)
   fi
+  if [ "$agent" = "claude" ]; then
+    docker_cmd+=(-e CLAUDE_CONFIG_DIR=/home/agent-home/.claude)
+  fi
   if [ "$agent" = "claude" ] \
     && [ -n "$effective_env_file" ] \
     && env_file_has_key "$effective_env_file" "AWS_ACCESS_KEY_ID" \
@@ -1488,6 +1491,9 @@ _dispatch_inner_command() {
       local -a exec_cmd=(docker exec -w "$container_work_dir")
       exec_cmd+=(-e "WRAPPER_PYTHON=${AGENT_CONTAINER_WRAPPER_PYTHON:-python}")
       exec_cmd+=(-e "TASK_PYTHON=$(container_task_python "$task_source_container")")
+      if [ "$agent" = "claude" ]; then
+        exec_cmd+=(-e CLAUDE_CONFIG_DIR=/home/agent-home/.claude)
+      fi
       if [ -n "${AGENT_CONTAINER_PASSTHROUGH_KEYS:-}" ]; then
         local key
         for key in $AGENT_CONTAINER_PASSTHROUGH_KEYS; do
@@ -1595,6 +1601,9 @@ _dispatch_inner_command() {
     )
     if [ "$agent" = "cursor" ]; then
       docker_cmd+=(-e CURSOR_CLI_BIN=/home/agent/.local/bin/agent)
+    fi
+    if [ "$agent" = "claude" ]; then
+      docker_cmd+=(-e CLAUDE_CONFIG_DIR=/home/agent-home/.claude)
     fi
     if [ "$agent" = "claude" ] \
       && [ -n "$effective_env_file" ] \

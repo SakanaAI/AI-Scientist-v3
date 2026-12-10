@@ -626,6 +626,7 @@ select_concept_figure_backend() {
   case "$AGENT" in
     claude)
       add_concept_figure_runtime_key "HEADLESS_BILLING"
+      add_concept_figure_runtime_key "HEADLESS_CLAUDE_AUTH"
       add_concept_figure_aws_credentials
       add_concept_figure_runtime_key "CLAUDE_CODE_USE_BEDROCK"
       add_concept_figure_secret_key "ANTHROPIC_API_KEY"

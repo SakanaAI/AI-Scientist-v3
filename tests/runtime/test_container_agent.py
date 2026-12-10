@@ -357,7 +357,7 @@ def test_headless_binary_selection_model_default_wrapper_python_and_idea_script_
         "HEADLESS_MODELS_DEV_CACHE=",
         "npx",
         "-y",
-        "git+https://github.com/RobertTLange/headless-cli.git#93cd9b06b85f848af1308c41e018991b33907c5e",
+        "git+https://github.com/RobertTLange/headless-cli.git#733bf647f37f94abff2acb45ec5cb86331f28177",
         "codex",
     ]
     # unset model defers to the headless default
@@ -745,6 +745,7 @@ def test_run_command_prompt_runs_command_in_container_or_natively(dock: _DockerS
     args = dock.args()
     for expected in (
         "HOME=/home/agent-home",
+        "CLAUDE_CONFIG_DIR=/home/agent-home/.claude",
         f"{dock.container_home}:/home/agent-home",
         "test-image:latest",
         "bash",
@@ -752,6 +753,8 @@ def test_run_command_prompt_runs_command_in_container_or_natively(dock: _DockerS
         "echo hello-figure",
     ):
         assert expected in args
+    allowed = _ok("agent_provider_allowed_env_keys claude '' ''\n").stdout.split()
+    assert "HEADLESS_CLAUDE_AUTH" in allowed
     # runs the command natively without a container
     marker = dock.root / "marker.txt"
     _ok(

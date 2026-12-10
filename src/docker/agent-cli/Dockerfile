@@ -60,7 +60,7 @@ RUN npm install -g \
     @earendil-works/pi-coding-agent@0.85.1 \
     opencode-ai@1.18.29
 
-ARG HEADLESS_COMMIT=93cd9b06b85f848af1308c41e018991b33907c5e
+ARG HEADLESS_COMMIT=733bf647f37f94abff2acb45ec5cb86331f28177
 RUN git clone --filter=blob:none https://github.com/RobertTLange/headless-cli.git /opt/headless \
     && git -C /opt/headless checkout --detach "$HEADLESS_COMMIT" \
     && test "$(git -C /opt/headless rev-parse HEAD)" = "$HEADLESS_COMMIT" \

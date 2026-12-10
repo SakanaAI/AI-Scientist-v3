@@ -432,7 +432,7 @@ def test_autoillustrate_is_not_vendored_and_image_pins_release_and_toolchain() -
         'test -r "$AUTOILLUSTRATE_HOME/prompts/phase1.md"',
         'test -r "$AUTOILLUSTRATE_HOME/scripts/compose.py"',
         'test -r "$AUTOILLUSTRATE_HOME/assets/panel_geometry.py"',
-        "ARG HEADLESS_COMMIT=93cd9b06b85f848af1308c41e018991b33907c5e",
+        "ARG HEADLESS_COMMIT=733bf647f37f94abff2acb45ec5cb86331f28177",
         'git -C /opt/headless checkout --detach "$HEADLESS_COMMIT"',
         "npm ci --ignore-scripts --prefix /opt/headless",
         "npm run build --prefix /opt/headless",
@@ -456,7 +456,7 @@ def test_autoillustrate_is_not_vendored_and_image_pins_release_and_toolchain() -
     assert dockerfile_text.count('test "$(autoillustrate --version)" = "$AUTOILLUSTRATE_VERSION"') == 2
     install_doc_text = _text("docs/install.md")
     assert (
-        "npx -y git+https://github.com/RobertTLange/headless-cli.git#93cd9b06b85f848af1308c41e018991b33907c5e"
+        "npx -y git+https://github.com/RobertTLange/headless-cli.git#733bf647f37f94abff2acb45ec5cb86331f28177"
         in install_doc_text
     )
 

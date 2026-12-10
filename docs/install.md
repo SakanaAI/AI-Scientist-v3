@@ -46,7 +46,7 @@ into the agent image. Git and Node.js/npm are required for native runs. You can
 verify the pinned runtime directly:
 
 ```bash
-npx -y git+https://github.com/RobertTLange/headless-cli.git#93cd9b06b85f848af1308c41e018991b33907c5e --version
+npx -y git+https://github.com/RobertTLange/headless-cli.git#733bf647f37f94abff2acb45ec5cb86331f28177 --version
 ```
 
 The Docker image already contains every backend CLI below. For native

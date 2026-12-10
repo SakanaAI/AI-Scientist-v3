@@ -1179,7 +1179,7 @@ def build_agent_command(
             "npx",
             "-y",
             "git+https://github.com/RobertTLange/headless-cli.git#"
-            "93cd9b06b85f848af1308c41e018991b33907c5e",
+            "733bf647f37f94abff2acb45ec5cb86331f28177",
             agent,
             "--debug",
             "--usage",

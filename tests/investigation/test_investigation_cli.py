@@ -42,7 +42,7 @@ HEADLESS_PREFIX = [
     "HEADLESS_MODELS_DEV_CACHE=",
     "npx",
     "-y",
-    "git+https://github.com/RobertTLange/headless-cli.git#93cd9b06b85f848af1308c41e018991b33907c5e",
+    "git+https://github.com/RobertTLange/headless-cli.git#733bf647f37f94abff2acb45ec5cb86331f28177",
 ]
 WORKER_MODULE = [sys.executable, "-m", "src.investigation.cli"]
 IDEA_FAILED = investigation_cli.IdeaGenerationResult(output="idea failed", exit_code=1, idea_dir=None)
