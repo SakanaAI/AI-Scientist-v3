@@ -155,7 +155,7 @@ def _rpc(socket_path: Path, request: object, *, read_response: bool = True) -> b
 def _rpc_ignoring_reset(socket_path: Path, request: object) -> None:
     try:
         _rpc(socket_path, request)
-    except ConnectionResetError:
+    except (BrokenPipeError, ConnectionResetError):
         pass
 
 
