@@ -358,9 +358,14 @@ def test_publication_archives_original_only_and_displaced_audit_inputs(tmp_path:
     validate_published_revision_evidence(snapshot, paper_dir)
     assert _workspace_bytes(revision_dir) == revision_before
 
-    # uses the revised bytes for shared audit inputs
+    # uses the revised bytes for shared audit inputs and retains seeded analysis scripts
     paper_dir, revision_dir = _pair(tmp_path / "shared")
     original_only = _write_original_only_files(paper_dir)
+    analysis_script = b"# @evidence[[paper_data.json]]\nprint(0.0106)\n"
+    for root in (paper_dir, revision_dir):
+        (root / "analysis").mkdir(parents=True, exist_ok=True)
+        (root / "analysis" / "recompute_certificates.py").write_bytes(analysis_script)
+    refresh_evidence_audit(paper_dir)
     revised_memory = b"Revised author notes.\n"
     (revision_dir / "memory.md").write_bytes(revised_memory)
     refresh_evidence_audit(revision_dir)
@@ -368,7 +373,9 @@ def test_publication_archives_original_only_and_displaced_audit_inputs(tmp_path:
     snapshot = _promote(paper_dir, revision_dir)
 
     assert (paper_dir / "memory.md").read_bytes() == revised_memory
+    assert (paper_dir / "analysis" / "recompute_certificates.py").read_bytes() == analysis_script
     assert not (snapshot / "ancillary" / "memory.md").exists()
+    assert not (snapshot / "ancillary" / "analysis" / "recompute_certificates.py").exists()
     for relative, content in original_only.items():
         if relative != "memory.md":
             assert (snapshot / "ancillary" / relative).read_bytes() == content

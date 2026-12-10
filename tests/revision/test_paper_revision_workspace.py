@@ -352,9 +352,18 @@ def _rerank(data: dict, ids: tuple[str, ...] = ("audit", "family")) -> dict:
 def test_paper_edit_preparation_preserves_sources_context_and_posthoc_inventory(
     tmp_path: Path,
 ) -> None:
-    # sources are seeded, the previous paper snapshotted, and the context records it
+    # sources and paper-step analysis scripts are seeded, snapshotted, and recorded
     sources = tmp_path / "sources"
     paper = _paper(sources)
+    analysis_dir = paper / "analysis" / "derived"
+    analysis_dir.mkdir(parents=True)
+    cert_script = paper / "analysis" / "recompute_certificates.py"
+    cert_script.write_text("# @evidence[[paper_data.json]]\nprint(0.0106)\n", encoding="utf-8")
+    derived_json = analysis_dir / "summary.json"
+    derived_json.write_text('{"n_outputs": 23, "min_multiplier": 0.0106}\n', encoding="utf-8")
+    outside_secret = sources / "outside.py"
+    outside_secret.write_text("must not copy\n", encoding="utf-8")
+    (paper / "analysis" / "linked.py").symlink_to(outside_secret)
     revision = sources / "revision"
     revision.mkdir()
 
@@ -364,8 +373,19 @@ def test_paper_edit_preparation_preserves_sources_context_and_posthoc_inventory(
     relative = (revision / "paper.tex").read_text().strip()
     assert (revision / relative).read_bytes() == (paper / relative).read_bytes()
     assert (revision / "previous_paper" / relative).read_bytes() == (paper / relative).read_bytes()
+    assert (revision / "analysis" / "recompute_certificates.py").read_bytes() == cert_script.read_bytes()
+    assert (
+        revision / "previous_paper" / "analysis" / "recompute_certificates.py"
+    ).read_bytes() == cert_script.read_bytes()
+    assert (revision / "analysis" / "derived" / "summary.json").read_bytes() == derived_json.read_bytes()
+    assert not (revision / "analysis" / "linked.py").exists()
     context = json.loads((revision / "paper_edit_context.json").read_text())
     assert "source_evidence" in context["seeded_workspace_artifacts"]
+    assert "analysis" in context["seeded_workspace_artifacts"]
+    assert any(
+        entry["path"] == str(paper / "analysis" / "linked.py") and entry["reason"] == "symlink"
+        for entry in context["skipped_snapshot_entries"]
+    )
 
     # the posthoc inventory is preserved before augmentation
     posthoc = tmp_path / "posthoc"
@@ -587,10 +607,14 @@ def test_paper_edit_context_omits_unreachable_aliases_in_external_review_and_pre
     assert "- Task `circpack` -> `./aggregated/circpack`" in normal_md
 
     # External-review revision mode omits unreachable sibling alias paths and guides to staged files.
-    for with_source_evidence in (True, False):
-        case_dir = tmp_path / f"revision_{with_source_evidence}"
-        source_paper = _paper(case_dir) if with_source_evidence else (case_dir / "paper")
-        if not with_source_evidence:
+    for with_staged_dirs in (True, False):
+        case_dir = tmp_path / f"revision_{with_staged_dirs}"
+        source_paper = _paper(case_dir) if with_staged_dirs else (case_dir / "paper")
+        if with_staged_dirs:
+            analysis = source_paper / "analysis"
+            analysis.mkdir()
+            (analysis / "recompute.py").write_text("print(23)\n", encoding="utf-8")
+        else:
             source_paper.mkdir(parents=True)
             (source_paper / "paper.tex").write_text("paper\n", encoding="utf-8")
         revision_out = case_dir / "attempt_01"
@@ -627,6 +651,7 @@ def test_paper_edit_context_omits_unreachable_aliases_in_external_review_and_pre
         assert "./previous_paper/" in guidance_text
         assert "./revision_feedback.json" in guidance_text
         assert "./source_evidence/" in guidance_text
+        assert "./analysis/" in guidance_text
 
         assert "./aggregated/" not in revision_md
         assert "./extra_tasks/" not in revision_md
@@ -635,7 +660,9 @@ def test_paper_edit_context_omits_unreachable_aliases_in_external_review_and_pre
         assert "paper_data.json" in revision_md
         assert "./previous_paper/" in revision_md
         assert "./revision_feedback.json" in revision_md
-        if with_source_evidence:
+        if with_staged_dirs:
             assert "`./source_evidence/` (staged in this workspace)" in revision_md
+            assert "`./analysis/` (staged in this workspace)" in revision_md
         else:
             assert "`./source_evidence/` (not staged in this run)" in revision_md
+            assert "`./analysis/` (not staged in this run)" in revision_md

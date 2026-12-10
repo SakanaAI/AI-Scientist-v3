@@ -37,9 +37,10 @@ PREVIOUS_PAPER_FILES = frozenset(
         "validation_report.json",
     }
 )
+ANALYSIS_DIRECTORY = "analysis"
 SOURCE_EVIDENCE_DIRECTORY = "source_evidence"
 PREVIOUS_PAPER_DIRECTORIES = frozenset(
-    {"appendix", "assets", "figures", "sections", SOURCE_EVIDENCE_DIRECTORY}
+    {ANALYSIS_DIRECTORY, "appendix", "assets", "figures", "sections", SOURCE_EVIDENCE_DIRECTORY}
 )
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 5000
@@ -320,11 +321,13 @@ def snapshot_previous_paper(source_dir: Path, snapshot_dir: Path) -> list[dict[s
     return skipped
 
 
-def seed_revision_source_evidence(snapshot_dir: Path, revision_dir: Path) -> list[dict[str, str]]:
-    """Seed inspectable sources at unchanged manuscript-relative paths."""
+def _seed_revision_directory(
+    snapshot_dir: Path, revision_dir: Path, directory_name: str
+) -> list[dict[str, str]]:
+    """Seed one snapshot directory at unchanged manuscript-relative paths."""
     _reject_symlink_components(revision_dir)
     source_fd = open_pinned_directory(snapshot_dir)
-    source = snapshot_dir / SOURCE_EVIDENCE_DIRECTORY
+    source = snapshot_dir / directory_name
     skipped: list[dict[str, str]] = []
     try:
         try:
@@ -362,6 +365,16 @@ def seed_revision_source_evidence(snapshot_dir: Path, revision_dir: Path) -> lis
     finally:
         os.close(source_fd)
     return skipped
+
+
+def seed_revision_source_evidence(snapshot_dir: Path, revision_dir: Path) -> list[dict[str, str]]:
+    """Seed inspectable sources at unchanged manuscript-relative paths."""
+    return _seed_revision_directory(snapshot_dir, revision_dir, SOURCE_EVIDENCE_DIRECTORY)
+
+
+def seed_revision_analysis(snapshot_dir: Path, revision_dir: Path) -> list[dict[str, str]]:
+    """Seed paper-step derived analysis scripts and outputs at unchanged relative paths."""
+    return _seed_revision_directory(snapshot_dir, revision_dir, ANALYSIS_DIRECTORY)
 
 
 def _previous_paper_data(snapshot_dir: Path) -> dict[str, Any]:

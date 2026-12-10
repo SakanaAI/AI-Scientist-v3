@@ -105,7 +105,7 @@ Integrate top-ranked analyses when they strengthen the paper's scientific story:
 - Use posthoc findings as additional evidence or deeper investigation supporting the central thesis.
 - Posthoc raw data is in `paper_data.json.posthoc_analyses[*].raw_data` with structured JSON. `run_analysis_code` shows how the data was produced.
 - When present, `paper_data.json.final_evaluation` is the sealed held-out result. Cite existing `final.metric.*` sources for scalar metrics, `final.evidence.episodes` for recorded observations and comparisons, and `final.qualification.*` for qualification facts. Keep development/search scores explicitly labeled as proxies. Candidate diagnostics remain unverified.
-- Treat `paper_data.json` as a read-only, host-generated evidence registry. Never add, modify, or delete its `final.*` or `study.final.*` sources to make claims validate. Put derived analysis in separate files and cite the existing evidence source with the relevant episode or field identified.
+- Treat `paper_data.json` as a read-only, host-generated evidence registry. Never add, modify, or delete its `final.*` or `study.final.*` sources to make claims validate. Put derived analysis scripts and outputs under `./analysis/` and cite the existing evidence source with the relevant episode or field identified.
 - Install auxiliary tools and libraries in a private directory under `$TMPDIR`, outside the manuscript workspace. Keep package trees and their symlinks out of the paper directory; they prevent safe resume.
 - Always include analyses ranked `main_results` or `supporting` by the ranking agent. Skip any analysis ranked `skip` entirely — do not discuss it in text and do not generate figures for it.
 - Route `appendix`-ranked posthoc analyses to Supplementary Information. Keep them out of the main body unless the ranking is changed on scientific grounds.
@@ -118,7 +118,7 @@ Use the `scientific-evidence` skill as the provenance contract for paper-writing
 
 Before or during drafting:
 - ensure the paper workspace has a `./scientific-evidence/` bundle; if it is missing, emit it first
-- add inline `@evidence[[...]]` refs near quantitative claims in `paper.tex` and near quantitative derivations in any analysis scripts you write during the paper step
+- add inline `@evidence[[...]]` refs near quantitative claims in `paper.tex` and near quantitative derivations in any analysis scripts you write under `./analysis/` during the paper step
 - when you generate derived artifacts such as figures, tables, or analysis outputs, write adjacent `.prov.json` sidecars when the skill contract requires them
 - keep evidence targets grounded in real files, stable ids, or generated artifacts that actually exist in the paper workspace
 

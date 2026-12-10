@@ -1166,6 +1166,7 @@ from pathlib import Path
 
 from src.investigation.paper_revision_workspace import (
     preserve_revision_posthoc,
+    seed_revision_analysis,
     seed_revision_source_evidence,
     snapshot_previous_paper,
 )
@@ -1211,6 +1212,9 @@ seeded_artifacts: list[str] = []
 skipped_snapshot_entries.extend(seed_revision_source_evidence(snapshot_dir, output_dir))
 if (output_dir / "source_evidence").is_dir():
     seeded_artifacts.append("source_evidence")
+skipped_snapshot_entries.extend(seed_revision_analysis(snapshot_dir, output_dir))
+if (output_dir / "analysis").is_dir():
+    seeded_artifacts.append("analysis")
 for name in (
     "paper.tex",
     "claims_grounding.json",
@@ -1358,9 +1362,9 @@ if isinstance(task_names, list):
 
 if external_review_mode:
     interpretation_guidance = [
-        "This external-review revision runs in an isolated workspace containing only staged revision files (paper_data.json, ./previous_paper/, ./revision_feedback.json, ./revision_feedback.md, and ./source_evidence/ when present); sibling result aliases are not mounted.",
-        "Use paper_data.json as the canonical quantitative evidence source and map from evaluated results to task families and variant families, and consult ./source_evidence/ when present for inspectable implementation code.",
-        "Distinguish family-level evaluated evidence from exact file-level provenance. If inspectable source code is unavailable in this workspace, qualify or narrow implementation-specific claims instead of claiming there are no evaluation results.",
+        "This external-review revision runs in an isolated workspace containing only staged revision files (paper_data.json, ./previous_paper/, ./revision_feedback.json, ./revision_feedback.md, ./source_evidence/ when present, and ./analysis/ when present); sibling result aliases are not mounted.",
+        "Use paper_data.json as the canonical quantitative evidence source and map from evaluated results to task families and variant families, and consult ./source_evidence/ and ./analysis/ when present for inspectable implementation code and paper-step derived analyses.",
+        "Distinguish family-level evaluated evidence from exact file-level provenance. If inspectable source code or a derived analysis script is unavailable in this workspace, narrow, qualify, or remove the unsupported claim instead of re-citing it to a source with a different scope or claiming there are no evaluation results.",
     ]
 else:
     interpretation_guidance = [
@@ -1397,6 +1401,11 @@ if external_review_mode:
         if "source_evidence" in seeded_artifacts
         else "`./source_evidence/` (not staged in this run)"
     )
+    analysis_note = (
+        "`./analysis/` (staged in this workspace)"
+        if "analysis" in seeded_artifacts
+        else "`./analysis/` (not staged in this run)"
+    )
     lines = [
         "# Paper Edit Context",
         "",
@@ -1404,15 +1413,17 @@ if external_review_mode:
         f"- Figure refresh mode: `{figure_refresh_mode}`",
         f"- Reference mode: `{reference_mode}`",
         f"- Source evidence: {source_evidence_note}",
+        f"- Paper-step analysis scripts: {analysis_note}",
         "",
         "## Editing Contract",
         "",
         "- Treat the current `paper.tex` and `claims_grounding.json` as seeded drafts to revise surgically.",
         "- Prior programs, reasoning, and validated contributions remain in scope unless the grounded artifacts force a correction.",
         "- Prefer preserving valid sections, tables, captions, and references over rewriting them.",
-        "- Rely only on the staged artifacts inside this isolated revision workspace: `paper_data.json`, `./previous_paper/`, `./revision_feedback.json`, `./revision_feedback.md`, and `./source_evidence/` when present. Sibling run directories are intentionally not mounted.",
+        "- Rely only on the staged artifacts inside this isolated revision workspace: `paper_data.json`, `./previous_paper/`, `./revision_feedback.json`, `./revision_feedback.md`, `./source_evidence/` when present, and `./analysis/` when present. Sibling run directories are intentionally not mounted.",
         "- Use `paper_data.json` as the canonical quantitative evidence source and map from evaluated results to task families and variant families.",
         "- Before editing implementation-specific method claims, inspect `./source_evidence/` when present; if inspectable source code is unavailable in this workspace, narrow or qualify those claims instead of inventing details.",
+        "- Before editing claims derived by paper-step scripts, inspect `./analysis/` when present; if the derivation is unavailable in this workspace, narrow, qualify, or remove the claim instead of re-citing it to a source with a different scope.",
         "- Before finalizing `paper.tex`, write `./method_scope_audit.md` and `./method_scope_audit.json` summarizing the shared method family, setting-specific mechanisms, and any manuscript claims that must be narrowed.",
         "- Keep the manuscript within the venue page budget; compress or localize changes before expanding scope.",
         "",

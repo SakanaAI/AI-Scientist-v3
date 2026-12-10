@@ -22,6 +22,7 @@ Read these files before editing:
 - `./paper_edit_context.json` and `./paper_edit_context.md`: manuscript provenance
 - `{{PAPER_DATA_PATH}}`: authoritative quantitative evidence
 - `./previous_paper/`: immutable snapshot of the manuscript being revised
+- `./analysis/` (when present): paper-step derived analysis scripts and outputs
 - `{{PAPER_BIB_PATH}}` and `{{PAPER_REFERENCES_PROVENANCE_PATH}}`: existing references
 
 ## Validation Context
@@ -62,6 +63,8 @@ final results separate. Preserve final qualification failures and validity limit
 winner or improvement claims. All existing evidence and manuscript validation gates apply.
 
 Implementation-specific claims require inspectable source evidence for the relevant evaluated implementation; cite readable files and locations (`./source_evidence/` when available). Hashes and previous audit verdicts identify provenance, not substantive support for implementation details. Details with unavailable source evidence must be removed or qualified; family-level alignment alone does not establish exact implementation or source identity.
+
+Derived quantitative claims produced by paper-step scripts require inspectable derivations under `./analysis/` (when present) tracing back to `paper_data.json`. Preserve valid derived citations when their scripts are staged; if a derived claim's script or underlying evidence is unavailable in this workspace, narrow, qualify, or remove the claim rather than re-citing it to a source that covers a different scope or sample count.
 
 Sequential optimization results support comparisons between evaluated configurations, not isolated causal attribution to a component. When ablations are missing or failed, narrow claims and state the limitation; never imply an unperformed experiment or invent measurements. Claims supported by actual controlled comparisons remain valid within their measured scope.
 
