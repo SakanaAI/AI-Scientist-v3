@@ -31,6 +31,7 @@ from .files import (
     utc_now,
 )
 from .harness_incumbent import (
+    reconcile_agent_run_incumbent,
     reconcile_harness_incumbent,
     runtime_baseline_correct,
     runtime_baseline_score,
@@ -1052,25 +1053,26 @@ def run_main_flow(
 
     outer_state = state_store.load_or_init_outer_state(results_dir, seed_program_dir, cfg.execution.resume)
     best_manifest = state_store.load_or_init_best_manifest(results_dir, seed_program_dir, cfg.execution.resume)
+    baseline_score = (
+        runtime_baseline_score(task_dir) if should_prepare_task_runtime else None
+    )
+    baseline_correct = (
+        runtime_baseline_correct(task_dir) if should_prepare_task_runtime else None
+    )
+    validated_baseline_program_dir = (
+        seed_program_dir if seed_is_validated_baseline else None
+    )
     if cfg.execution.harness_evaluated_attempts:
-        baseline_score = (
-            runtime_baseline_score(task_dir) if should_prepare_task_runtime else None
-        )
-
         def reconcile() -> bool:
             return reconcile_harness_incumbent(
                 task_dir=task_dir,
                 results_dir=results_dir,
                 seed_program_dir=seed_program_dir,
                 baseline_score=baseline_score,
-                baseline_correct=(
-                    runtime_baseline_correct(task_dir) if should_prepare_task_runtime else None
-                ),
+                baseline_correct=baseline_correct,
                 best_manifest=best_manifest,
                 outer_state=outer_state,
-                validated_baseline_program_dir=(
-                    seed_program_dir if seed_is_validated_baseline else None
-                ),
+                validated_baseline_program_dir=validated_baseline_program_dir,
                 trust_native=not containerize,
             )
 
@@ -1092,6 +1094,18 @@ def run_main_flow(
                 ),
             )
             return 2
+        state_store.save_best_manifest(results_dir, best_manifest)
+        state_store.save_outer_state(results_dir, outer_state)
+    elif reconcile_agent_run_incumbent(
+        task_dir=task_dir,
+        results_dir=results_dir,
+        seed_program_dir=seed_program_dir,
+        baseline_score=baseline_score,
+        baseline_correct=baseline_correct,
+        best_manifest=best_manifest,
+        outer_state=outer_state,
+        validated_baseline_program_dir=validated_baseline_program_dir,
+    ):
         state_store.save_best_manifest(results_dir, best_manifest)
         state_store.save_outer_state(results_dir, outer_state)
 
