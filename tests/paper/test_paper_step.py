@@ -746,6 +746,18 @@ def test_validate_and_compile_paper_standalone_language_gate(tmp_path: Path) -> 
     assert report["feedback"]["language_validation_warnings"] == []
 
 
+@pytest.mark.parametrize("notes", ["[see][]", "[e.g.,][Section 3]", "[p. 3]", "[see]\n  [p. 3]"])
+def test_validate_and_compile_paper_checks_keys_of_citations_with_notes(
+    tmp_path: Path, notes: str
+) -> None:
+    write_valid_artifacts(tmp_path)
+    tex = valid_tex().replace("\\cite{RefKey2024}", f"\\citep{notes}{{RefKey2024, UnknownKey}}")
+    (tmp_path / "paper.tex").write_text(tex, encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"cites unknown BibTeX keys: \['UnknownKey'\]"):
+        paper_step.validate_and_compile_paper(tmp_path)
+    assert _report(tmp_path)["citation_count"] == 2
+
+
 def test_validate_and_compile_paper_fails_on_invalid_tex_and_grounding(tmp_path: Path) -> None:
     # fails on invalid tex (missing sections / unknown citation key)
     for name, tex in (

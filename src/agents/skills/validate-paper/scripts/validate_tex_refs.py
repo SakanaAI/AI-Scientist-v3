@@ -22,7 +22,7 @@ SECTION_PATTERNS = {
         re.IGNORECASE,
     ),
 }
-CITE_RE = re.compile(r"\\cite[a-zA-Z*]*\{([^}]+)\}")
+CITE_RE = re.compile(r"\\cite[a-zA-Z*]*(?:\s*\[[^\]]*\])*\s*\{([^}]+)\}")
 KEY_RE = re.compile(r"@\w+\{([^,]+),")
 SUPPLEMENT_HEADING_RE = re.compile(
     r"\\section\s*\{\s*supplementary\s+information\s*\}",

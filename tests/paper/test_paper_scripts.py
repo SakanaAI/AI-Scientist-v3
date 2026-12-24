@@ -833,6 +833,10 @@ _NONPRIMITIVE_IF_MACROS = (
 TEX_CASES = [
     pytest.param(VALID_TEX, (), id="accepts-substantive-si"),
     pytest.param(
+        VALID_TEX.replace("Intro.", "Intro \\citep[e.g.,][Section 3]{UnknownKey}."),
+        ("Unknown citation keys in tex: ['UnknownKey']",), id="unknown-key-in-citation-with-notes",
+    ),
+    pytest.param(
         VALID_TEX.split("\\clearpage\n\\appendix\n", maxsplit=1)[0] + "\\end{document}\n",
         (MISSING_SI_HEADING,), id="missing-si",
     ),
