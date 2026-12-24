@@ -1,4 +1,4 @@
-"""Trusted incumbent selection for harness-evaluated campaigns."""
+"""Trusted incumbent selection for harness-evaluated and agent-run campaigns."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from src.variants_pipeline.deliverables import (
     normalize_deliverable_paths,
 )
 
-from .files import read_json, resolve_path
+from .files import evaluation_results_complete, read_json, resolve_path
 from .program_clone import _NONOVERRIDABLE_EXCLUDES
 from .program_spec import entrypoint_relpath_from_spec
 
@@ -197,6 +197,59 @@ def _is_native_manifest(manifest: dict[str, Any]) -> bool:
     return manifest.get("producer") == "harness_eval"
 
 
+def _agent_run_program_evaluation(program_dir: Path) -> _TrustedProgramEvaluation | None:
+    program_dir = resolve_path(program_dir)
+    if not evaluation_results_complete(program_dir):
+        return None
+    manifest_path = program_dir / "evaluation_manifest.json"
+    try:
+        manifest_path.lstat()
+        manifest_exists = True
+    except FileNotFoundError:
+        manifest_exists = False
+    except OSError:
+        return None
+    if manifest_exists:
+        manifest = _read_harness_json(manifest_path)
+        if manifest is None:
+            return None
+        if "program_id" in manifest and manifest.get("program_id") != program_dir.name:
+            return None
+    if entrypoint_relpath_from_spec(program_dir) is None:
+        return None
+    metrics = _read_harness_json(program_dir / "metrics.json")
+    correct = _read_harness_json(program_dir / "correct.json")
+    if not metrics or not correct or correct.get("correct") is not True:
+        return None
+    score = _finite_score(metrics.get("combined_score"))
+    return _TrustedProgramEvaluation(score, True) if score is not None else None
+
+
+def _apply_incumbent_state(
+    *,
+    incumbent_program: Path,
+    incumbent_evaluation: _TrustedProgramEvaluation,
+    source_attempt_id: object,
+    best_manifest: dict[str, Any],
+    outer_state: dict[str, Any],
+) -> None:
+    best_manifest.pop("program_path", None)
+    best_manifest.update(
+        program_dir=str(incumbent_program),
+        entrypoint_path=(
+            entrypoint_relpath_from_spec(incumbent_program, required=False) or "src/program.py"
+        ),
+        combined_score=incumbent_evaluation.score,
+        correct=incumbent_evaluation.correct,
+        source_attempt_id=source_attempt_id,
+    )
+    outer_state.update(
+        best_program_dir=str(incumbent_program),
+        best_combined_score=incumbent_evaluation.score,
+        best_correct=incumbent_evaluation.correct,
+    )
+
+
 def _legacy_program_dir(best_manifest: dict[str, Any]) -> Path | None:
     program_dir_raw = best_manifest.get("program_dir")
     if isinstance(program_dir_raw, str) and program_dir_raw.strip():
@@ -273,18 +326,76 @@ def reconcile_harness_incumbent(
         incumbent_evaluation = seed_evaluation
         source_attempt_id = "bootstrap"
 
-    best_manifest.update(
-        program_dir=str(incumbent_program),
-        entrypoint_path=(
-            entrypoint_relpath_from_spec(incumbent_program, required=False) or "src/program.py"
-        ),
-        combined_score=incumbent_evaluation.score,
-        correct=incumbent_evaluation.correct,
+    _apply_incumbent_state(
+        incumbent_program=incumbent_program,
+        incumbent_evaluation=incumbent_evaluation,
         source_attempt_id=source_attempt_id,
+        best_manifest=best_manifest,
+        outer_state=outer_state,
     )
-    outer_state.update(
-        best_program_dir=str(incumbent_program),
-        best_combined_score=incumbent_evaluation.score,
-        best_correct=incumbent_evaluation.correct,
+    return True
+
+
+def reconcile_agent_run_incumbent(
+    *,
+    task_dir: Path,
+    results_dir: Path,
+    seed_program_dir: Path,
+    baseline_score: float | None,
+    baseline_correct: bool | None,
+    best_manifest: dict[str, Any],
+    outer_state: dict[str, Any],
+    validated_baseline_program_dir: Path | None = None,
+) -> bool:
+    """Seed an agent-run campaign from a validated runtime baseline without clobbering winners."""
+    baseline_program_dir = resolve_path(
+        validated_baseline_program_dir or task_dir / "program_0"
+    )
+    seed_program_dir = resolve_path(seed_program_dir)
+    results_dir = resolve_path(results_dir)
+    validated_baseline = _finite_score(baseline_score)
+    if (
+        seed_program_dir != baseline_program_dir
+        or validated_baseline is None
+        or not isinstance(baseline_correct, bool)
+    ):
+        return False
+    seed_evaluation = _TrustedProgramEvaluation(validated_baseline, baseline_correct)
+
+    persisted_program = _legacy_program_dir(best_manifest)
+    persisted_program_is_managed = (
+        persisted_program is not None
+        and persisted_program != seed_program_dir
+        and persisted_program != results_dir
+        and persisted_program.is_relative_to(results_dir)
+    )
+    persisted_evaluation = (
+        _agent_run_program_evaluation(persisted_program)
+        if persisted_program_is_managed and persisted_program is not None
+        else None
+    )
+
+    if persisted_evaluation is not None and (
+        persisted_evaluation.correct > seed_evaluation.correct
+        or (
+            persisted_evaluation.correct == seed_evaluation.correct
+            and persisted_evaluation.score > seed_evaluation.score
+        )
+    ):
+        assert persisted_program is not None
+        incumbent_program = persisted_program
+        incumbent_evaluation = persisted_evaluation
+        source_attempt_id = best_manifest.get("source_attempt_id")
+    else:
+        incumbent_program = seed_program_dir
+        incumbent_evaluation = seed_evaluation
+        source_attempt_id = "bootstrap"
+
+    _apply_incumbent_state(
+        incumbent_program=incumbent_program,
+        incumbent_evaluation=incumbent_evaluation,
+        source_attempt_id=source_attempt_id,
+        best_manifest=best_manifest,
+        outer_state=outer_state,
     )
     return True

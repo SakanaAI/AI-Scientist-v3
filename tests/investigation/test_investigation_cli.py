@@ -35,6 +35,7 @@ from src.investigation.task_runtime import (
     TaskRuntimePreparationReport,
     TaskRuntimePreparationResult,
 )
+from src.pipeline.config import investigation_completion_payload
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 CLI = "src.investigation.cli"
 HEADLESS_PREFIX = [
@@ -1911,3 +1912,170 @@ def test_main_container_preflight_requires_docker_and_default_image_but_skips_cu
     assert exit_code == 2
     assert image_mock.call_count == 0
     assert idea_mock.call_count == 2
+
+
+def test_main_agent_run_seeds_validated_runtime_baseline_and_classifies_outcomes(
+    tmp_path: Path,
+) -> None:
+    def _write_isolated_experiment(
+        exp: Path,
+        *,
+        idea_id: str,
+        score: float,
+        overall_pass: bool,
+    ) -> Path:
+        make_program_dir(exp / "program_1", content="# candidate\n")
+        (exp / "program_1" / "metrics.json").write_text(
+            json.dumps({"combined_score": score}), encoding="utf-8"
+        )
+        (exp / "program_1" / "correct.json").write_text('{"correct": true}', encoding="utf-8")
+        (exp / "program_1" / "evaluation_manifest.json").write_text(
+            json.dumps(
+                {
+                    "producer": "isolated_evaluator",
+                    "schema_version": 1,
+                    "program_id": "program_1",
+                    "output_dir": "../.evaluation_outputs/program_1/attempt_1",
+                    "returncode": 0,
+                    "published_summaries": ["metrics.json", "correct.json"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (exp / "rubric_status.json").write_text(
+            json.dumps(
+                {
+                    "attempt_id": f"{idea_id}_attempt_01",
+                    "idea_id": idea_id,
+                    "overall_pass": overall_pass,
+                    "rubrics": [
+                        {
+                            "id": "score_threshold",
+                            "pass": overall_pass,
+                            "evidence": str(score),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return exp
+
+    def _run_containerized_agent_run(
+        root: Path,
+        *,
+        baseline_score: float,
+        baseline_correct: bool,
+        candidate_score: float,
+        overall_pass: bool = False,
+    ) -> tuple[Path, Path]:
+        task_dir, results_dir, cfg = _main_setup(root)
+        cfg.container.enabled = True
+        cfg.container.image = "ghcr.io/example/custom-agent:latest"
+        cfg.execution.harness_evaluated_attempts = False
+        (task_dir / ".agentic_runtime.json").write_text(
+            json.dumps(
+                {
+                    "baseline_combined_score": baseline_score,
+                    "baseline_correct": baseline_correct,
+                }
+            ),
+            encoding="utf-8",
+        )
+        idea_workspace = _write_idea_workspace(root / "idea_workspace")
+        exp = _write_isolated_experiment(
+            results_dir / "ideas" / "01_idea" / "attempt_01",
+            idea_id="idea_0001",
+            score=candidate_score,
+            overall_pass=overall_pass,
+        )
+        with (
+            patch(f"{CLI}.load_config", return_value=cfg),
+            _docker_available(),
+            patch(f"{CLI}.prepare_task_runtime", return_value=True),
+            patch(f"{CLI}.run_idea_generation", return_value=_idea_result(idea_workspace)),
+            patch(f"{CLI}.run_single_attempt", return_value=_attempt_result(exp)),
+        ):
+            exit_code = investigation_cli.main()
+        assert exit_code == 0
+        return task_dir, results_dir
+
+    # below-baseline candidate in agent-run mode retains bootstrap and finishes completed_no_winner
+    _, below_results = _run_containerized_agent_run(
+        tmp_path / "below_baseline",
+        baseline_score=0.62863456611131,
+        baseline_correct=True,
+        candidate_score=0.6269326434304687,
+        overall_pass=False,
+    )
+    below_manifest = json.loads((below_results / "best_program_manifest.json").read_text())
+    below_outer = json.loads((below_results / "outer_state.json").read_text())
+    assert below_manifest["source_attempt_id"] == "bootstrap"
+    assert below_manifest["combined_score"] == pytest.approx(0.62863456611131)
+    assert below_manifest["correct"] is True
+    assert below_outer["best_combined_score"] == pytest.approx(0.62863456611131)
+    assert below_outer["best_correct"] is True
+    below_completion = investigation_completion_payload(below_results)
+    assert below_completion is not None
+    assert below_completion["outcome"] == "completed_no_winner"
+
+    # above-baseline candidate updates best_manifest and finishes as winner; resume preserves it
+    above_task, above_results = _run_containerized_agent_run(
+        tmp_path / "above_baseline",
+        baseline_score=0.62863456611131,
+        baseline_correct=True,
+        candidate_score=0.70,
+        overall_pass=False,
+    )
+    above_manifest = json.loads((above_results / "best_program_manifest.json").read_text())
+    assert above_manifest["source_attempt_id"] == "idea_0001_attempt_01"
+    assert above_manifest["combined_score"] == pytest.approx(0.70)
+    above_completion = investigation_completion_payload(above_results)
+    assert above_completion is not None
+    assert above_completion["outcome"] == "winner"
+
+    resume_cfg = InvestigationConfig(
+        paths=PathsConfig(task_dir=str(above_task), results_dir=str(above_results)),
+        execution=ExecutionConfig(
+            resume=True,
+            max_idea_cycles=2,
+            harness_evaluated_attempts=False,
+        ),
+        container=ContainerConfig(enabled=True, image="ghcr.io/example/custom-agent:latest"),
+    )
+    idea_2 = _write_idea_workspace(tmp_path / "above_baseline" / "idea_2", idea_id="idea_0002")
+    exp_2 = _write_isolated_experiment(
+        above_results / "ideas" / "02_idea" / "attempt_01",
+        idea_id="idea_0002",
+        score=0.65,
+        overall_pass=False,
+    )
+    with (
+        patch(f"{CLI}.load_config", return_value=resume_cfg),
+        _docker_available(),
+        patch(f"{CLI}.prepare_task_runtime", return_value=True),
+        patch(f"{CLI}.run_idea_generation", return_value=_idea_result(idea_2)),
+        patch(f"{CLI}.run_single_attempt", return_value=_attempt_result(exp_2)),
+    ):
+        assert investigation_cli.main() == 0
+    resumed_manifest = json.loads((above_results / "best_program_manifest.json").read_text())
+    assert resumed_manifest["source_attempt_id"] == "idea_0001_attempt_01"
+    assert resumed_manifest["combined_score"] == pytest.approx(0.70)
+
+    # incorrect baseline still lets a lower-scoring correct candidate become winner
+    _, invalid_baseline_results = _run_containerized_agent_run(
+        tmp_path / "incorrect_baseline",
+        baseline_score=0.9,
+        baseline_correct=False,
+        candidate_score=0.5,
+        overall_pass=True,
+    )
+    invalid_manifest = json.loads(
+        (invalid_baseline_results / "best_program_manifest.json").read_text()
+    )
+    assert invalid_manifest["source_attempt_id"] == "idea_0001_attempt_01"
+    assert invalid_manifest["combined_score"] == pytest.approx(0.5)
+    assert invalid_manifest["correct"] is True
+    invalid_completion = investigation_completion_payload(invalid_baseline_results)
+    assert invalid_completion is not None
+    assert invalid_completion["outcome"] == "winner"

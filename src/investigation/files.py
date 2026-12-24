@@ -403,10 +403,12 @@ def evaluation_results_complete(program_dir: Path) -> bool:
         summaries = manifest.get("published_summaries")
         return (
             manifest.get("schema_version") == 1
+            and not isinstance(manifest.get("returncode"), bool)
             and manifest.get("returncode") == 0
             and isinstance(manifest.get("output_dir"), str)
             and bool(manifest["output_dir"].strip())
             and isinstance(summaries, list)
+            and all(isinstance(item, str) for item in summaries)
             and set(summaries) == {"metrics.json", "correct.json"}
         )
 
@@ -418,6 +420,7 @@ def evaluation_results_complete(program_dir: Path) -> bool:
             manifest.get("producer") in (None, *_HOST_EVALUATION_BOUNDARIES)
             and manifest.get("execution_boundary") == host_boundary
             and manifest.get("program_id") == program_dir.name
+            and not isinstance(manifest.get("returncode"), bool)
             and manifest.get("returncode") == 0
             and isinstance(manifest.get("command"), list)
             and bool(manifest["command"])
@@ -438,6 +441,7 @@ def evaluation_results_complete(program_dir: Path) -> bool:
         manifest.get("producer") in (None, "harness_eval")
         and required_harness_fields <= manifest.keys()
         and manifest.get("program_id") == program_dir.name
+        and not isinstance(manifest.get("exit_code"), bool)
         and manifest.get("exit_code") == 0
         and isinstance(manifest.get("command"), list)
         and bool(manifest["command"])
