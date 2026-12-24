@@ -450,7 +450,8 @@ def test_autoillustrate_is_not_vendored_and_image_pins_release_and_toolchain() -
         'drawio_arch="${TARGETARCH:-$(dpkg --print-architecture)}"',
         "drawio-${drawio_arch}-${DRAWIO_VERSION}.deb",
         'echo "${drawio_sha256}  /tmp/drawio.deb" | sha256sum -c -',
-        'pip install --no-cache-dir "scholarly==1.7.11" "httpx==0.27.2"',
+        'pip install --no-cache-dir "scholarly==1.7.11" "httpx==0.27.2" "bibtexparser==1.4.4"',
+        'python -c "from scholarly import ProxyGenerator, scholarly"',
     ):
         assert fragment in dockerfile_text, fragment
     assert dockerfile_text.count('test "$(autoillustrate --version)" = "$AUTOILLUSTRATE_VERSION"') == 2
