@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from src.investigation.harness_incumbent import (
+    reconcile_agent_run_incumbent,
     reconcile_harness_incumbent,
     runtime_baseline_correct,
     runtime_baseline_score,
@@ -44,6 +45,26 @@ def _write_sealed_score(program_dir: Path, score: float) -> None:
                 "command": ["docker", "start", "--attach", "sandbox"],
                 "started_at": "2026-08-21T00:00:00Z",
                 "finished_at": "2026-08-21T00:00:01Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_isolated_score(program_dir: Path, score: float, *, program_id: str | None = None) -> None:
+    (program_dir / "metrics.json").write_text(
+        json.dumps({"combined_score": score}), encoding="utf-8"
+    )
+    (program_dir / "correct.json").write_text('{"correct": true}', encoding="utf-8")
+    (program_dir / "evaluation_manifest.json").write_text(
+        json.dumps(
+            {
+                "producer": "isolated_evaluator",
+                "schema_version": 1,
+                "program_id": program_id or program_dir.name,
+                "output_dir": "../.evaluation_outputs/program_1/attempt_abc",
+                "returncode": 0,
+                "published_summaries": ["metrics.json", "correct.json"],
             }
         ),
         encoding="utf-8",
@@ -241,3 +262,213 @@ def test_bootstrap_derives_entrypoint_from_program_spec(tmp_path: Path) -> None:
 
     assert manifest["program_dir"] == str(seed)
     assert manifest["entrypoint_path"] == "src/main.py"
+
+
+def test_agent_run_incumbent_seeds_baseline_and_preserves_superior_isolated_candidates(
+    tmp_path: Path,
+) -> None:
+    # fresh frozen seed takes the validated runtime baseline
+    base = tmp_path / "fresh"
+    seed = _seed(base, entrypoint="main.py")
+    results_dir = base / "results"
+    frozen = _freeze_seed_program(seed, results_dir)
+    best = state_store.load_or_init_best_manifest(
+        results_dir=results_dir, seed_program_dir=frozen, resume=False
+    )
+    outer = state_store.load_or_init_outer_state(
+        results_dir=results_dir, seed_program_dir=frozen, resume=False
+    )
+
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.6286,
+        baseline_correct=True,
+        best_manifest=best,
+        outer_state=outer,
+        validated_baseline_program_dir=frozen,
+    )
+    assert best["program_dir"] == str(frozen)
+    assert best["entrypoint_path"] == "src/main.py"
+    assert best["combined_score"] == 0.6286
+    assert best["correct"] is True
+    assert best["source_attempt_id"] == "bootstrap"
+    assert outer["best_combined_score"] == 0.6286
+    assert outer["best_correct"] is True
+
+    # resume preserves a strictly superior isolated_evaluator candidate
+    superior = _program(results_dir / "ideas" / "01_a" / "program_1")
+    _write_isolated_score(superior, 0.75)
+    best.update(
+        program_dir=str(superior),
+        combined_score=0.75,
+        correct=True,
+        source_attempt_id="idea_0001_attempt_01",
+    )
+
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.6286,
+        baseline_correct=True,
+        best_manifest=best,
+        outer_state=outer,
+        validated_baseline_program_dir=frozen,
+    )
+    assert best["program_dir"] == str(superior.resolve())
+    assert best["combined_score"] == 0.75
+    assert best["source_attempt_id"] == "idea_0001_attempt_01"
+    assert outer["best_combined_score"] == 0.75
+
+    # resume replaces inferior, tied, incomplete, mismatched, unmanaged, or symlinked candidates
+    for label, score, mutate in (
+        ("inferior", 0.6269, lambda _p: None),
+        ("tied", 0.6286, lambda _p: None),
+        ("pending", 0.99, lambda p: (p / ".evaluation_pending").write_text("{}", encoding="utf-8")),
+        ("wrong_program_id", 0.99, lambda p: _write_isolated_score(p, 0.99, program_id="program_9")),
+    ):
+        cand_dir = results_dir / "cases" / label / "program_1"
+        _program(cand_dir)
+        _write_isolated_score(cand_dir, score)
+        mutate(cand_dir)
+        case_best: dict[str, Any] = {
+            "program_dir": str(cand_dir),
+            "combined_score": score,
+            "correct": True,
+            "source_attempt_id": f"attempt_{label}",
+        }
+        case_outer: dict[str, Any] = {}
+        assert reconcile_agent_run_incumbent(
+            task_dir=base / "task",
+            results_dir=results_dir,
+            seed_program_dir=frozen,
+            baseline_score=0.6286,
+            baseline_correct=True,
+            best_manifest=case_best,
+            outer_state=case_outer,
+            validated_baseline_program_dir=frozen,
+        ), label
+        assert case_best["program_dir"] == str(frozen), label
+        assert case_best["combined_score"] == 0.6286, label
+        assert case_best["source_attempt_id"] == "bootstrap", label
+
+    # unmanaged and symlinked candidates fall back to the validated baseline
+    unmanaged = _program(base / "outside" / "program_1")
+    _write_isolated_score(unmanaged, 9.0)
+    unmanaged_best: dict[str, Any] = {
+        "program_dir": str(unmanaged),
+        "combined_score": 9.0,
+        "correct": True,
+        "source_attempt_id": "attempt_unmanaged",
+    }
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.6286,
+        baseline_correct=True,
+        best_manifest=unmanaged_best,
+        outer_state={},
+        validated_baseline_program_dir=frozen,
+    )
+    assert unmanaged_best["source_attempt_id"] == "bootstrap"
+
+    symlinked = _program(results_dir / "cases" / "symlinked" / "program_1")
+    _write_isolated_score(symlinked, 9.0)
+    external_metrics = base / "external-metrics.json"
+    external_metrics.write_text('{"combined_score": 9.0}', encoding="utf-8")
+    (symlinked / "metrics.json").unlink()
+    (symlinked / "metrics.json").symlink_to(external_metrics)
+    symlink_best: dict[str, Any] = {
+        "program_dir": str(symlinked),
+        "combined_score": 9.0,
+        "correct": True,
+        "source_attempt_id": "attempt_symlink",
+    }
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.6286,
+        baseline_correct=True,
+        best_manifest=symlink_best,
+        outer_state={},
+        validated_baseline_program_dir=frozen,
+    )
+    assert symlink_best["source_attempt_id"] == "bootstrap"
+
+
+def test_agent_run_incumbent_handles_incorrect_baseline_and_unseeded_skips(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / "incorrect"
+    seed = _seed(base)
+    results_dir = base / "results"
+    frozen = _freeze_seed_program(seed, results_dir)
+    best = state_store.load_or_init_best_manifest(
+        results_dir=results_dir, seed_program_dir=frozen, resume=False
+    )
+    outer: dict[str, Any] = {}
+
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.9,
+        baseline_correct=False,
+        best_manifest=best,
+        outer_state=outer,
+        validated_baseline_program_dir=frozen,
+    )
+    assert best["correct"] is False
+    assert best["combined_score"] == 0.9
+    assert best["source_attempt_id"] == "bootstrap"
+
+    # a correct candidate beats an incorrect baseline regardless of score
+    candidate = _program(results_dir / "ideas" / "01_fix" / "program_1")
+    _write_isolated_score(candidate, 0.1)
+    best.update(
+        program_dir=str(candidate),
+        combined_score=0.1,
+        correct=True,
+        source_attempt_id="idea_0001_attempt_01",
+    )
+    assert reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.9,
+        baseline_correct=False,
+        best_manifest=best,
+        outer_state=outer,
+        validated_baseline_program_dir=frozen,
+    )
+    assert best["program_dir"] == str(candidate.resolve())
+    assert best["correct"] is True
+    assert best["source_attempt_id"] == "idea_0001_attempt_01"
+
+    # missing baseline or non-baseline custom seed is a no-op
+    untouched = {"program_dir": str(frozen), "combined_score": None, "correct": None}
+    assert not reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=None,
+        baseline_correct=None,
+        best_manifest=untouched,
+        outer_state={},
+        validated_baseline_program_dir=frozen,
+    )
+    assert not reconcile_agent_run_incumbent(
+        task_dir=base / "task",
+        results_dir=results_dir,
+        seed_program_dir=frozen,
+        baseline_score=0.6,
+        baseline_correct=True,
+        best_manifest=untouched,
+        outer_state={},
+        validated_baseline_program_dir=None,
+    )
+    assert untouched["combined_score"] is None
