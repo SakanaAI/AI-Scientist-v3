@@ -1,4 +1,4 @@
-"""Trusted incumbent selection for harness-evaluated campaigns."""
+"""Trusted incumbent selection for harness-evaluated and agent-run campaigns."""
 
 from __future__ import annotations
 
@@ -201,12 +201,21 @@ def _agent_run_program_evaluation(program_dir: Path) -> _TrustedProgramEvaluatio
     program_dir = resolve_path(program_dir)
     if not evaluation_results_complete(program_dir):
         return None
-    manifest = _read_harness_json(program_dir / "evaluation_manifest.json")
-    if (
-        manifest is not None
-        and "program_id" in manifest
-        and manifest.get("program_id") != program_dir.name
-    ):
+    manifest_path = program_dir / "evaluation_manifest.json"
+    try:
+        manifest_path.lstat()
+        manifest_exists = True
+    except FileNotFoundError:
+        manifest_exists = False
+    except OSError:
+        return None
+    if manifest_exists:
+        manifest = _read_harness_json(manifest_path)
+        if manifest is None:
+            return None
+        if "program_id" in manifest and manifest.get("program_id") != program_dir.name:
+            return None
+    if entrypoint_relpath_from_spec(program_dir) is None:
         return None
     metrics = _read_harness_json(program_dir / "metrics.json")
     correct = _read_harness_json(program_dir / "correct.json")
@@ -224,6 +233,7 @@ def _apply_incumbent_state(
     best_manifest: dict[str, Any],
     outer_state: dict[str, Any],
 ) -> None:
+    best_manifest.pop("program_path", None)
     best_manifest.update(
         program_dir=str(incumbent_program),
         entrypoint_path=(
@@ -356,6 +366,7 @@ def reconcile_agent_run_incumbent(
     persisted_program_is_managed = (
         persisted_program is not None
         and persisted_program != seed_program_dir
+        and persisted_program != results_dir
         and persisted_program.is_relative_to(results_dir)
     )
     persisted_evaluation = (
