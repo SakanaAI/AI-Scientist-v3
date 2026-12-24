@@ -76,7 +76,7 @@ RUN git clone --filter=blob:none https://github.com/RobertTLange/headless-cli.gi
 ENV HEADLESS_BIN=/usr/local/bin/headless \
     AUTOILLUSTRATE_HEADLESS_BIN=/usr/local/bin/headless
 
-RUN pip install --no-cache-dir "scholarly==1.7.11" "httpx==0.27.2"
+RUN pip install --no-cache-dir "scholarly==1.7.11" "httpx==0.27.2" "bibtexparser==1.4.4"
 
 ARG DRAWIO_VERSION=30.0.2
 ARG TARGETARCH
