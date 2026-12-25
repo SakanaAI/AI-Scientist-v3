@@ -235,6 +235,12 @@ See `src/variants_pipeline/README.md` for the full stage reference, the standalo
 generalization, and output layout. `configs/variants_config.yaml` lists every
 variants option.
 
+If the evaluator rejects a variant (`correct=false`), `paper_data.json` still lists it
+with its status, run counts, raw runs, and `limitations`, but gives it no mean, no
+comparison with the control, and no citable score. This includes a variant that ran
+correctly and missed a threshold in the task's evaluator, because `correct` alone does
+not separate that case from a crash or an invalid result.
+
 ## Post-hoc analysis phase
 
 Run post-hoc analyses against a completed scientist run as the `posthoc` phase;
