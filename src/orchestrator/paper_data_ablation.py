@@ -16,6 +16,13 @@ from .paper_evaluation_evidence import ablation_evaluation_evidence
 
 
 _IDENTIFIER_RE = re.compile(r"[^a-z0-9]+")
+# Tells the author of the paper why a rejected variant has no mean and no comparison.
+_REJECTED_VARIANT_LIMITATIONS = (
+    "The evaluator accepted no run of this variant. Its recorded scores, here and in "
+    "aggregated/, support no comparison, claim, or figure.",
+    "The cause may be a crash, an invalid result, or a missed threshold; report only causes "
+    "supported by evaluator evidence.",
+)
 
 
 def utc_now() -> str:
@@ -145,6 +152,22 @@ def _float_column_values(rows: list[dict[str, str]], column_name: str) -> list[f
     return values
 
 
+def _rejected_variants(run_rows: list[dict[str, str]]) -> set[str]:
+    """Return variants of which the evaluator rejected at least one run and accepted none.
+
+    A rejected program has a score too: a claimed sum, 0.0 or -1e9, but also a proper
+    measurement that missed a threshold of the task. The verdict does not say which, so no
+    such score supports a comparison. Runs without a verdict do not reject a variant.
+    """
+    verdicts: dict[str, set[bool | None]] = defaultdict(set)
+    for row in run_rows:
+        variant_id = (row.get("variant_id") or "").strip()
+        verdicts[variant_id].add(_safe_bool(row.get("correct")))
+    return {
+        variant_id for variant_id, seen in verdicts.items() if False in seen and True not in seen
+    }
+
+
 def _cross_task_variant_metadata(results_dir: Path, task_name: str) -> dict[str, dict[str, Any]]:
     """Load optional variant metadata from extra_tasks/<task>/<variant>/variant_spec.json."""
     task_root = results_dir / "extra_tasks" / task_name
@@ -169,6 +192,7 @@ def _summarize_cross_task_run_summary(
     task_name: str,
     csv_path: Path,
     variant_metadata: dict[str, dict[str, Any]],
+    rejected_variants: set[str],
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Summarize per-variant stats from aggregated/<task>/run_summary.csv."""
     task_payload: dict[str, Any] = {}
@@ -210,6 +234,23 @@ def _summarize_cross_task_run_summary(
         variant_key = _slug(variant_id)
         metric_key = _slug(metric_name)
         base = f"result.{task_key}.{variant_key}"
+        if variant_id in rejected_variants:
+            # No statistics, but the author can still cite how many runs were accepted.
+            task_payload[variant_id].update(
+                mean=None, std=None, min=None, max=None,
+                limitations=list(_REJECTED_VARIANT_LIMITATIONS),
+            )
+            for field in ("n", "correct_count"):
+                grounding_sources[f"{base}.{field}"] = {
+                    "id": f"{base}.{field}",
+                    "type": "count",
+                    "value": task_payload[variant_id][field],
+                    "task_name": task_name,
+                    "variant_id": variant_id,
+                    "variant_kind": variant_kind,
+                    "source_csv": str(csv_path),
+                }
+            continue
         for field in ("mean", "std", "min", "max"):
             value = stats.get(field)
             if value is None:
@@ -246,6 +287,7 @@ def _summarize_cross_task_metric_values(
     csv_path: Path,
     task_payload: dict[str, Any],
     variant_metadata: dict[str, dict[str, Any]],
+    rejected_variants: set[str],
 ) -> dict[str, dict[str, Any]]:
     """Register summaries for every numeric metric in metric_values.csv."""
     values_by_metric: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -255,6 +297,7 @@ def _summarize_cross_task_metric_values(
         metric_value = _safe_float(row.get("metric_value"))
         if (
             variant_id
+            and variant_id not in rejected_variants
             and metric_name
             and metric_value is not None
             and math.isfinite(metric_value)
@@ -491,12 +534,14 @@ def collect_cross_task_results(results_dir: Path) -> dict[str, Any]:
         task_sources: dict[str, dict[str, Any]] = {}
         summary_csv_path = task_dir / "run_summary.csv"
         summary_rows = _read_csv_rows(summary_csv_path)
+        rejected_variants = _rejected_variants(summary_rows)
         if summary_rows:
             task_payload, task_sources = _summarize_cross_task_run_summary(
                 rows=summary_rows,
                 task_name=task_name,
                 csv_path=summary_csv_path,
                 variant_metadata=variant_metadata,
+                rejected_variants=rejected_variants,
             )
         else:
             timeseries_csv_path = task_dir / "run_timeseries.csv"
@@ -516,6 +561,7 @@ def collect_cross_task_results(results_dir: Path) -> dict[str, Any]:
             csv_path=metric_values_path,
             task_payload=task_payload,
             variant_metadata=variant_metadata,
+            rejected_variants=rejected_variants,
         )
 
         if task_payload:
@@ -626,6 +672,7 @@ def build_ablation_paper_data(
     variant_dirs = sorted(path for path in (resolved / "variants").iterdir() if path.is_dir())
     run_rows = _read_csv_rows(resolved / "aggregated" / "run_summary.csv")
     metric_rows = _read_csv_rows(resolved / "aggregated" / "metric_values.csv")
+    rejected_variants = _rejected_variants(run_rows)
 
     runs_by_variant: dict[str, list[dict[str, Any]]] = defaultdict(list)
     metrics_by_variant: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
@@ -691,6 +738,7 @@ def build_ablation_paper_data(
                 "evaluation_evidence": evaluation_evidence,
                 "primary_metric_name": primary_metric_name,
                 "primary_metric_value": primary_metric_value,
+                **({"variant_rejected": True} if variant_id in rejected_variants else {}),
             }
         )
 
@@ -812,6 +860,13 @@ def build_ablation_paper_data(
                 "aggregated_timeseries": str(resolved / "aggregated" / "timeseries.csv") if (resolved / "aggregated" / "timeseries.csv").exists() else None,
             },
         }
+        if variant_id in rejected_variants:
+            # Without a summary there is no comparison and no metric source either.
+            variant_payload.update(
+                primary_metric_summary=None,
+                metric_summaries={},
+                limitations=list(_REJECTED_VARIANT_LIMITATIONS),
+            )
         variants.append(variant_payload)
 
     variants.sort(key=lambda item: str(item.get("variant_id", "")))
@@ -859,7 +914,7 @@ def build_ablation_paper_data(
         ),
     )[:10]
     best_correct = _best_by_score(correct_programs)
-    best_any = _best_by_score(all_programs)
+    best_any = _best_by_score([row for row in all_programs if not row.get("variant_rejected")])
     improvement_trace: list[dict[str, Any]] = []
 
     study_id = _slug(study_id_override or resolved.name)
@@ -937,6 +992,18 @@ def build_ablation_paper_data(
         metric_name = str(variant.get("primary_metric_name") or "combined_score")
         metric_key = _slug(metric_name)
         variant_key = _slug(variant_id)
+        if variant_id in rejected_variants:
+            # The author can still cite how many runs were accepted.
+            for field in ("run_count", "correct_run_count"):
+                register_source(
+                    f"ablation.study_{study_id}.variant_{variant_key}.{field}",
+                    {
+                        "type": "count",
+                        "value": variant[field],
+                        "study_id": study_id,
+                        "variant_id": variant_id,
+                    },
+                )
         summary = variant.get("primary_metric_summary")
         if isinstance(summary, dict):
             for field in ("mean", "std", "min", "max"):

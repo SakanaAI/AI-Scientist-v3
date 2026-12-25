@@ -43,6 +43,7 @@ ABLATION_VARIANTS = (
     ("control_best", "Control (best program)", "control", (0.55, 0.57)),
     ("ablation_no_deep_aux_mlp", "Single-layer linear auxiliary classifiers", "ablation", (0.52, 0.54)),
 )
+CONTROL, ABLATION = (variant_id for variant_id, *_ in ABLATION_VARIANTS)
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -80,7 +81,10 @@ def _write_program_result(
     _write_json(idea_dir / "idea_bundle.json", {**IDEA_BUNDLE, "idea_id": idea_id})
 
 
-def _write_ablation_bundle(root: Path) -> None:
+def _write_ablation_bundle(
+    root: Path, runs_by_variant: dict[str, list[tuple[float, str]]] | None = None
+) -> None:
+    """Write two variants; `runs_by_variant` replaces the (score, `correct`) pairs of a variant."""
     run_summary = [
         "run_id,evaluation_id,variant_id,variant_kind,base_program,agent_name,correct,"
         "combined_score,overall_pass,primary_metric_name,primary_metric_value,program_dir,results_dir"
@@ -88,11 +92,14 @@ def _write_ablation_bundle(root: Path) -> None:
     metric_values = ["run_id,evaluation_id,variant_id,metric_name,metric_value,is_primary_metric"]
     timeseries = ["run_id,evaluation_id,variant_id,series_name,step,value"]
     summary_variants = []
-    for variant_id, title, kind, runs in ABLATION_VARIANTS:
+    for variant_id, title, kind, scores in ABLATION_VARIANTS:
+        runs = (runs_by_variant or {}).get(variant_id, [(score, "True") for score in scores])
+        passed = all(correct != "False" for _, correct in runs)
+        status = "completed" if passed else "failed"
         summary_variants.append(
             {
-                "variant_id": variant_id, "kind": kind, "title": title, "status": "completed",
-                "rubric_passed": True, "eval_count": 1, "exit_code": 0,
+                "variant_id": variant_id, "kind": kind, "title": title, "status": status,
+                "rubric_passed": passed, "eval_count": 1, "exit_code": 0,
                 "analysis_files": {
                     "run_summary.csv": True, "metric_values.csv": True, "timeseries.csv": True,
                 },
@@ -107,7 +114,7 @@ def _write_ablation_bundle(root: Path) -> None:
         _write_json(
             variant_dir / "run_manifest.json",
             {"variant_id": variant_id, "variant_kind": kind, "title": title,
-             "status": "completed", "eval_count": 1},
+             "status": status, "eval_count": 1},
         )
         _write_json(variant_dir / "rubric_contract.json", {"variant_id": variant_id, "rubrics": []})
         _write_json(
@@ -116,13 +123,13 @@ def _write_ablation_bundle(root: Path) -> None:
         )
         bundle = variant_dir / "task_bundle" / "program_1"
         _write_text(bundle / "src" / "program.py", "print('ok')\n")
-        for rep, accuracy in enumerate(runs):
+        for rep, (accuracy, correct) in enumerate(runs):
             rep_dir = bundle / f"rep_{rep}"
             rep_dir.mkdir(parents=True, exist_ok=True)
             prefix = f"rep_{rep},{variant_id}_eval_1,{variant_id}"
             run_summary.append(
-                f"{prefix},{kind},best,unknown,True,{accuracy},True,test_accuracy,{accuracy},"
-                f"{bundle / 'src'},{rep_dir}"
+                f"{prefix},{kind},best,unknown,{correct},{accuracy},{passed},test_accuracy,"
+                f"{accuracy},{bundle / 'src'},{rep_dir}"
             )
             metric_values.append(f"{prefix},test_accuracy,{accuracy},True")
             metric_values.append(f"{prefix},training_time,{100.0 + rep},False")
@@ -254,6 +261,105 @@ def test_build_paper_data_supports_ablation_bundle_layout(tmp_path: Path) -> Non
         f"ablation.study_{study_id}.compare_control_best_vs_ablation_no_deep_aux_mlp"
         ".test_accuracy.mean_delta"
     ) in data["grounding_sources"]
+
+
+def _variants_with_citable_scores(data: dict[str, Any]) -> set[str]:
+    """Return every variant that a metric source takes its value from."""
+    return {CONTROL, ABLATION} & {
+        source.get(key)
+        for source in data["grounding_sources"].values()
+        if source["type"] == "metric"
+        for key in ("variant_id", "baseline_variant_id", "idea_id")
+    }
+
+
+def test_rejected_variant_stays_listed_with_a_reason_but_without_a_citable_score(
+    tmp_path: Path,
+) -> None:
+    # the rejected ablation looks better than the control, which has 0.55 and 0.57
+    bundle = tmp_path / "ablations"
+    _write_ablation_bundle(bundle, {ABLATION: [(3.1, "False"), (3.0, "False")]})
+    investigation = tmp_path / "investigation"
+    _write_program_result(investigation, "01_demo", score=0.5)
+
+    for data in (
+        paper_data.build_paper_data(bundle),
+        paper_data.build_paper_data(investigation, ablations_dir=bundle),
+    ):
+        assert _variants_with_citable_scores(data) == {CONTROL}
+        assert data["best_any"]["combined_score"] == 0.57
+        study = data["ablation_studies"][0]
+        assert study["comparisons"] == []
+        variant = next(item for item in study["variants"] if item["variant_id"] == ABLATION)
+        assert variant["status"] == "failed"
+        assert [(run["combined_score"], run["correct"]) for run in variant["runs"]] == [
+            (3.1, False), (3.0, False),
+        ]
+        assert variant["primary_metric_summary"] is None
+        assert variant["metric_summaries"] == {}
+        assert "accepted no run" in variant["limitations"][0]
+        # the author can still cite that no run was accepted
+        base = f"ablation.study_{study['study_id']}.variant_{ABLATION}"
+        assert data["grounding_sources"][f"{base}.run_count"]["value"] == 2
+        assert data["grounding_sources"][f"{base}.correct_run_count"]["value"] == 0
+
+
+@pytest.mark.parametrize(
+    ("variant_id", "verdicts", "with_scores", "comparison_count"),
+    [
+        pytest.param(CONTROL, ("False", "False"), {ABLATION}, 0, id="rejected_anchor"),
+        pytest.param(ABLATION, ("False", ""), {CONTROL}, 0, id="rejected_and_unjudged"),
+        pytest.param(ABLATION, ("False", "True"), {CONTROL, ABLATION}, 1, id="partly_rejected"),
+        pytest.param(ABLATION, ("", ""), {CONTROL, ABLATION}, 1, id="unjudged"),
+        pytest.param(ABLATION, ("n/a", "n/a"), {CONTROL, ABLATION}, 1, id="unreadable"),
+    ],
+)
+def test_only_a_rejection_without_an_accepted_run_withholds_scores(
+    tmp_path: Path,
+    variant_id: str,
+    verdicts: tuple[str, str],
+    with_scores: set[str],
+    comparison_count: int,
+) -> None:
+    _write_ablation_bundle(tmp_path, {variant_id: list(zip((0.9, 0.8), verdicts, strict=True))})
+
+    data = paper_data.build_paper_data(tmp_path)
+
+    assert _variants_with_citable_scores(data) == with_scores
+    study = data["ablation_studies"][0]
+    assert study["anchor_variant_id"] == CONTROL
+    assert len(study["comparisons"]) == comparison_count
+    explained = {item["variant_id"] for item in study["variants"] if "limitations" in item}
+    counted = {
+        source["variant_id"]
+        for source_id, source in data["grounding_sources"].items()
+        if source_id.endswith(".correct_run_count")
+    }
+    assert explained == counted == {CONTROL, ABLATION} - with_scores
+
+
+def test_bundle_without_the_correct_column_keeps_its_scores(tmp_path: Path) -> None:
+    _write_ablation_bundle(tmp_path)
+    path = tmp_path / "aggregated" / "run_summary.csv"
+    rows = [line.split(",") for line in path.read_text(encoding="utf-8").splitlines()]
+    column = rows[0].index("correct")
+    _write_text(path, "\n".join(",".join(row[:column] + row[column + 1 :]) for row in rows) + "\n")
+
+    data = paper_data.build_paper_data(tmp_path)
+
+    assert _variants_with_citable_scores(data) == {CONTROL, ABLATION}
+    assert len(data["ablation_studies"][0]["comparisons"]) == 1
+
+
+def test_rejected_search_program_can_still_be_best_any(tmp_path: Path) -> None:
+    investigation = tmp_path / "investigation"
+    _write_program_result(investigation, "01_demo", score=9.0, correct=False)
+    _write_ablation_bundle(tmp_path / "ablations")
+
+    data = paper_data.build_paper_data(investigation, ablations_dir=tmp_path / "ablations")
+
+    assert data["best_any"]["combined_score"] == 9.0
+    assert data["best_correct"]["combined_score"] == 0.57
 
 
 def test_build_paper_data_merges_nested_or_sibling_ablation_bundle_and_skips_ambiguous_ones(
@@ -547,6 +653,34 @@ def test_cross_task_metric_only_tasks_use_variant_metadata_and_skip_non_finite_v
     assert sources["result.finite.x.valid.mean"]["value"] == 3.0
     assert sources["result.finite.x.huge.mean"]["value"] == 0.0
     assert not any("not_finite" in source_id for source_id in sources)
+
+
+def test_cross_task_withholds_scores_of_a_rejected_variant(tmp_path: Path) -> None:
+    task_dir = tmp_path / "aggregated" / "demo"
+    _write_text(
+        task_dir / "run_summary.csv",
+        RUN_SUMMARY_HEADER + "X,ablation,3.1,eval,3.1,false\nY,ablation,2.5,eval,2.5,true\n",
+    )
+    _write_text(
+        task_dir / "metric_values.csv",
+        METRIC_VALUES_HEADER
+        + "x_1,X,eval,3.1,true\nx_1,X,seconds,60.0,false\ny_1,Y,seconds,70.0,false\n",
+    )
+
+    result = collect_cross_task_results(tmp_path)
+
+    entry = result["cross_task_results"]["demo"]["X"]
+    assert (entry["n"], entry["correct_count"]) == (1, 0)
+    assert [entry[field] for field in ("mean", "std", "min", "max")] == [None] * 4
+    assert "accepted no run" in entry["limitations"][0]
+    assert "limitations" not in result["cross_task_results"]["demo"]["Y"]
+    sources = result["grounding_sources"]
+    assert {key: value["value"] for key, value in sources.items() if value["variant_id"] == "X"} == {
+        "result.demo.x.n": 1,
+        "result.demo.x.correct_count": 0,
+    }
+    assert sources["result.demo.y.eval.mean"]["value"] == 2.5
+    assert sources["result.demo.y.seconds.mean"]["value"] == 70.0
 
 
 SLUG_COLLISION_CASES = [
