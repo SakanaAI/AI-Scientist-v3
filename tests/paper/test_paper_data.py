@@ -338,6 +338,19 @@ def test_only_a_rejection_without_an_accepted_run_withholds_scores(
     assert explained == counted == {CONTROL, ABLATION} - with_scores
 
 
+def test_bundle_without_the_correct_column_keeps_its_scores(tmp_path: Path) -> None:
+    _write_ablation_bundle(tmp_path)
+    path = tmp_path / "aggregated" / "run_summary.csv"
+    rows = [line.split(",") for line in path.read_text(encoding="utf-8").splitlines()]
+    column = rows[0].index("correct")
+    _write_text(path, "\n".join(",".join(row[:column] + row[column + 1 :]) for row in rows) + "\n")
+
+    data = paper_data.build_paper_data(tmp_path)
+
+    assert _variants_with_citable_scores(data) == {CONTROL, ABLATION}
+    assert len(data["ablation_studies"][0]["comparisons"]) == 1
+
+
 def test_rejected_search_program_can_still_be_best_any(tmp_path: Path) -> None:
     investigation = tmp_path / "investigation"
     _write_program_result(investigation, "01_demo", score=9.0, correct=False)
