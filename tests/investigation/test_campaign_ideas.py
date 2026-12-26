@@ -35,6 +35,7 @@ from src.investigation.models import (
 )
 from src.investigation.run_checkpoint import CheckpointResult
 from src.orchestrator import state as state_store
+from src.orchestrator.paper_data import build_paper_data
 from tests.e2e import test_agent_execution_pipeline as script_tests
 from tests.program_testutils import make_program_dir
 
@@ -411,6 +412,178 @@ def test_repeated_generation_failures_abort_before_consuming_campaign(tmp_path: 
         state = json.loads((results_dir / "outer_state.json").read_text(encoding="utf-8"))
         assert state["current_cycle"] == expected_cycle, name
         assert state["failure_streak"] == expected_streak, name
+
+
+# --------------------------------------------------------------------------- interrupted attempts
+
+
+class _Campaign:
+    """The real single-worker flow with a fake agent that can stop the process during an attempt."""
+
+    def __init__(self, root: Path, *, title: str = "Same idea") -> None:
+        self.task_dir = _make_task_dir(root)
+        self.results_dir = root / "results"
+        self.title = title
+        self.starts = 0
+
+    def _generate(self, **kwargs: Any) -> IdeaGenerationResult:
+        workspace = Path(kwargs["output_dir"])
+        workspace.mkdir(parents=True)
+        rubrics = [{"id": "score", "description": "improve score", "type": "metric"}]
+        bundle = {
+            "idea_id": f"idea_{kwargs['cycle_index']:04d}", "title": self.title.format(start=self.starts),
+            "hypothesis": "improve", "implementation_plan": ["implement"], "target_rubrics": rubrics,
+            "notes_for_agent": "",
+        }
+        (workspace / "idea_bundle.json").write_text(json.dumps(bundle), encoding="utf-8")
+        (workspace / "target_rubrics.json").write_text(json.dumps(rubrics), encoding="utf-8")
+        return IdeaGenerationResult("ok", 0, workspace)
+
+    def run(
+        self,
+        *,
+        resume: bool,
+        cycles: int = 3,
+        stop_in: int | None = None,
+        best_cycle: int | None = None,
+        generate: Any = None,
+    ) -> int:
+        """Run or resume. Cycle N scores N / 10, and 9.0 when it is ``best_cycle``."""
+        self.starts += 1
+
+        def attempt(**kwargs: Any) -> RunAttemptResult:
+            cycle = int(kwargs["attempt_id"].split("_")[1])
+            experiment_dir = self.results_dir / "ideas" / kwargs["idea_dir_name"]
+            if (experiment_dir / "program_0").exists():  # the same refusal as in src/scripts/run.sh
+                return RunAttemptResult("Idea directory already contains run artifacts", 1, None)
+            for index, score in enumerate((0.0, 9.0 if cycle == best_cycle else cycle / 10)):
+                program = experiment_dir / f"program_{index}"
+                make_program_dir(program, content="x = 1\n")
+                (program / "metrics.json").write_text(json.dumps({"combined_score": score}), encoding="utf-8")
+                (program / "correct.json").write_text(json.dumps({"correct": True}), encoding="utf-8")
+            if cycle == stop_in:
+                raise KeyboardInterrupt
+            return RunAttemptResult("done", 0, experiment_dir)
+
+        cfg = InvestigationConfig(
+            agent=AgentConfig(name="pi", model="deepseek/test"),
+            paths=PathsConfig(task_dir=str(self.task_dir), results_dir=str(self.results_dir)),
+            execution=ExecutionConfig(max_idea_cycles=cycles, resume=resume),
+            paper=PaperConfig(enabled=False),
+            container=ContainerConfig(),
+        )
+        with (
+            patch("src.investigation.cli.load_config", return_value=cfg),
+            patch("src.investigation.cli.run_idea_generation", side_effect=generate or self._generate),
+            patch("src.investigation.cli.run_single_attempt", side_effect=attempt),
+        ):
+            return investigation_cli.main()
+
+    def stop(self, **kwargs: Any) -> None:
+        with pytest.raises(KeyboardInterrupt):
+            self.run(**kwargs)
+
+    def ideas(self) -> list[int]:
+        return [row["cycle_index"] for row in self._rows(state_store.ideas_history_path(self.results_dir))]
+
+    def attempts(self) -> list[tuple[int, int]]:
+        """Cycle and exit code of each recorded attempt."""
+        rows = self._rows(state_store.attempts_history_path(self.results_dir))
+        return [(row["cycle_index"], row["run_exit_code"]) for row in rows]
+
+    def winner(self) -> tuple[float, float]:
+        """The score in the manifest and the score of the program that it names."""
+        best = json.loads((self.results_dir / "best_program_manifest.json").read_text(encoding="utf-8"))
+        metrics = json.loads((Path(best["program_dir"]) / "metrics.json").read_text(encoding="utf-8"))
+        return best["combined_score"], metrics["combined_score"]
+
+    def interrupted(self) -> list[Path]:
+        return sorted((self.results_dir / "_interrupted").glob("*/*/program_1"))
+
+    @staticmethod
+    def _rows(path: Path) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("stop_in", [1, 2, 3])
+def test_resume_runs_the_interrupted_cycle_again(tmp_path: Path, stop_in: int) -> None:
+    campaign = _Campaign(tmp_path)
+    campaign.stop(resume=False, stop_in=stop_in, best_cycle=stop_in)
+
+    assert campaign.run(resume=True) == 0
+    assert campaign.attempts() == [(1, 0), (2, 0), (3, 0)]
+    assert campaign.ideas() == [1, 2, 3]
+    # The cut-off program with 9.0 stays on disk, but neither the search nor the paper counts it.
+    assert len(campaign.interrupted()) == 1
+    assert campaign.winner() == (0.3, 0.3)
+    paper_data = build_paper_data(campaign.results_dir)
+    assert paper_data["totals"]["ideas"] == 3
+    assert "9.0" not in json.dumps(paper_data)
+    events = (campaign.results_dir / "events.jsonl").read_text(encoding="utf-8")
+    assert events.count('"interrupted_cycle_reopened"') == 1
+
+
+def test_every_interruption_gives_its_cycle_back(tmp_path: Path) -> None:
+    campaign = _Campaign(tmp_path, title="Idea of start {start}")
+    campaign.stop(resume=False, stop_in=2)
+    campaign.stop(resume=True, stop_in=2)
+    campaign.stop(resume=True, generate=Mock(side_effect=KeyboardInterrupt))
+    assert campaign.run(resume=True) == 0
+    assert campaign.attempts() == [(1, 0), (2, 0), (3, 0)]
+    assert len(campaign.interrupted()) == 2
+
+
+@pytest.mark.parametrize("step", ["save_outer_state", "rename", "write_private_text"])
+def test_reopening_a_cycle_can_itself_be_interrupted(tmp_path: Path, step: str) -> None:
+    campaign = _Campaign(tmp_path)
+    campaign.stop(resume=False, stop_in=2)
+    with patch.object(Path if step == "rename" else state_store, step, side_effect=KeyboardInterrupt):
+        campaign.stop(resume=True)
+    assert campaign.run(resume=True) == 0
+    assert campaign.attempts() == [(1, 0), (2, 0), (3, 0)]
+    assert campaign.ideas() == [1, 2, 3]
+
+
+def test_resume_continues_after_a_finished_cycle(tmp_path: Path) -> None:
+    campaign = _Campaign(tmp_path)
+    assert campaign.run(resume=False, cycles=2, best_cycle=1) == 0
+    assert campaign.run(resume=True, cycles=3) == 0
+    assert campaign.attempts() == [(1, 0), (2, 0), (3, 0)]
+    assert not (campaign.results_dir / "_interrupted").exists()
+
+
+def test_resume_keeps_a_winner_whose_attempt_row_is_missing(tmp_path: Path) -> None:
+    campaign = _Campaign(tmp_path)
+    append = state_store.append_jsonl
+
+    def stop_before_the_row(path: Path, data: dict[str, Any], **kwargs: Any) -> None:
+        if path.name == state_store.ATTEMPTS_HISTORY_FILE and data["cycle_index"] == 2:
+            raise KeyboardInterrupt
+        append(path, data, **kwargs)
+
+    with patch.object(state_store, "append_jsonl", stop_before_the_row):
+        campaign.stop(resume=False, best_cycle=2)
+    assert campaign.run(resume=True) == 0
+    assert campaign.winner() == (9.0, 9.0)
+
+
+def test_resume_leaves_ideas_of_parallel_workers_alone(tmp_path: Path) -> None:
+    # Their rows are merged into this history, but their directories are in worker_NN/ideas.
+    campaign = _Campaign(tmp_path)
+    assert campaign.run(resume=False, cycles=2) == 0
+    state_store.append_jsonl(
+        state_store.ideas_history_path(campaign.results_dir), {"cycle_index": 3, "parallel_worker_index": 2}
+    )
+    assert campaign.run(resume=True, cycles=2) == 0
+    assert campaign.ideas() == [1, 2, 3]
+    assert not (campaign.results_dir / "_interrupted").exists()
+
+
+def test_a_fresh_start_does_not_reopen_a_cycle(tmp_path: Path) -> None:
+    campaign = _Campaign(tmp_path, title="Idea of start {start}")
+    campaign.stop(resume=False, stop_in=2)
+    assert campaign.run(resume=False) == 0
+    assert campaign.attempts() == [(1, 0), (1, 0), (2, 0), (3, 0)]
 
 
 # --------------------------------------------------------------------------- agent selection

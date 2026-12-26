@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import stat
+import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -636,6 +637,45 @@ def idea_dir(results_dir: Path, idea_dir_name: str) -> Path:
 def attempt_dir(results_dir: Path, idea_dir_name: str, attempt_dir_name: str) -> Path:
     """Handle attempt dir logic for this module."""
     return idea_dir(results_dir, idea_dir_name) / attempt_dir_name
+
+
+def reopen_interrupted_cycle(
+    results_dir: Path,
+    outer_state: dict[str, Any],
+    best_program_dir: Path,
+) -> Path | None:
+    """Give back a cycle whose attempt was cut off, and move its idea out of ``ideas/``.
+
+    ``current_cycle`` is saved before the attempt starts, so a process that stops during the
+    attempt leaves an idea without an attempt row. That cycle has to run again. The leftovers move
+    away, because ``run.sh`` refuses a directory that already has programs and the paper data
+    counts every evaluated program below ``ideas/``. Returns the archive directory, or None when
+    the last idea has its attempt row.
+    """
+    ideas = _load_jsonl_records(ideas_history_path(results_dir))
+    attempts = _load_jsonl_records(attempts_history_path(results_dir))
+    last_idea = ideas[-1] if ideas else {}
+    cycle = last_idea.get("cycle_index")
+    # Rows of parallel workers are merged into this history, but their ideas stay in worker_NN/.
+    if not isinstance(cycle, int) or "parallel_worker_index" in last_idea:
+        return None
+    if any(attempt.get("cycle_index") == cycle for attempt in attempts):
+        return None
+    idea_dirs = list((results_dir / "ideas").glob(f"{cycle:02d}_*"))
+    if any(best_program_dir.resolve().is_relative_to(path.resolve()) for path in idea_dirs):
+        # Stopped after the winner was saved: only the row is missing, and the winner stays in place.
+        return None
+
+    outer_state["current_cycle"] = cycle - 1
+    save_outer_state(results_dir, outer_state)
+    archive_dir = results_dir / "_interrupted" / f"cycle_{cycle:04d}_{time.time_ns()}"
+    archive_dir.mkdir(parents=True)
+    for path in idea_dirs:
+        path.rename(archive_dir / path.name)
+    # Last, so that after a stop before this line the next resume finds the row and finishes the move.
+    kept = [json.dumps(idea, sort_keys=True) for idea in ideas if idea.get("cycle_index") != cycle]
+    write_private_text(ideas_history_path(results_dir), "".join(f"{line}\n" for line in kept))
+    return archive_dir
 
 
 def archive_for_prune(
