@@ -106,7 +106,7 @@ def build_watermark_block() -> str:
 
 def strip_managed_block(src: str) -> str:
     """Return ``src`` without the orchestrator-managed watermark block."""
-    return _MANAGED_BLOCK_RE.sub("", src, count=1)
+    return _MANAGED_BLOCK_RE.sub("", src)
 
 
 def has_managed_watermark(src: str) -> bool:
@@ -122,10 +122,13 @@ def add_watermark(src: str) -> str:
     block's settings run last (see ``build_watermark_block``), so they win.
     """
     block = build_watermark_block()
-    if has_managed_watermark(src):
-        return _MANAGED_BLOCK_RE.sub(lambda _match: block, src, count=1)
-    pos = find_documentclass_end(src)
-    return src[:pos] + block + src[pos:]
+    first_match = _MANAGED_BLOCK_RE.search(src)
+    if first_match is None:
+        pos = find_documentclass_end(src)
+        return src[:pos] + block + src[pos:]
+    prefix = src[: first_match.start()]
+    suffix = _MANAGED_BLOCK_RE.sub("", src[first_match.end() :])
+    return prefix + block + suffix
 
 
 def _read_regular_tex(path: Path) -> str:
