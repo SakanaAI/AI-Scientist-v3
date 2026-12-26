@@ -837,6 +837,10 @@ TEX_CASES = [
         ("Unknown citation keys in tex: ['UnknownKey']",), id="unknown-key-in-citation-with-notes",
     ),
     pytest.param(
+        VALID_TEX.replace("Intro.", "Intro \\citep[see {Figure [3]}]{UnknownKey}."),
+        ("Unknown citation keys in tex: ['UnknownKey']",), id="unknown-key-after-bracket-in-braces",
+    ),
+    pytest.param(
         VALID_TEX.split("\\clearpage\n\\appendix\n", maxsplit=1)[0] + "\\end{document}\n",
         (MISSING_SI_HEADING,), id="missing-si",
     ),

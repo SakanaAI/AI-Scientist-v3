@@ -746,7 +746,10 @@ def test_validate_and_compile_paper_standalone_language_gate(tmp_path: Path) -> 
     assert report["feedback"]["language_validation_warnings"] == []
 
 
-@pytest.mark.parametrize("notes", ["[see][]", "[e.g.,][Section 3]", "[p. 3]", "[see]\n  [p. 3]"])
+@pytest.mark.parametrize(
+    "notes",
+    ["[see][]", "[e.g.,][Section 3]", "[p. 3]", "[see]\n  [p. 3]", "[see {Figure [3]}]"],
+)
 def test_validate_and_compile_paper_checks_keys_of_citations_with_notes(
     tmp_path: Path, notes: str
 ) -> None:
