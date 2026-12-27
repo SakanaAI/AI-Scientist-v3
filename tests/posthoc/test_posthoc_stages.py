@@ -866,6 +866,16 @@ _SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]]]]
         {"decisions": [{"analysis_id": "a1", "accepted": True, "reason": "good"}]},
         {"a1": (True, "good")},
     ),
+    (
+        "partial_schema_accepted_list_rejected_null",
+        {"accepted": [{"id": "a1", "reason": "good"}], "rejected": None},
+        None,
+    ),
+    (
+        "partial_schema_rejected_list_accepted_null",
+        {"accepted": None, "rejected": [{"id": "a1", "reason": "bad"}]},
+        None,
+    ),
 ]
 
 

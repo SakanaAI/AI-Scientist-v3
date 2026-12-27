@@ -246,14 +246,18 @@ def _parse_selection_decisions(
         if isinstance(raw.get("decisions"), list):
             entries = raw["decisions"]
         elif isinstance(raw.get("accepted"), list) or isinstance(raw.get("rejected"), list):
-            for entry in raw.get("accepted", []):
+            accepted = raw.get("accepted", [])
+            rejected = raw.get("rejected", [])
+            if not isinstance(accepted, list) or not isinstance(rejected, list):
+                return None
+            for entry in accepted:
                 if not isinstance(entry, dict):
                     continue
                 analysis_id = _entry_id(entry)
                 if not analysis_id:
                     continue
                 decisions[analysis_id] = (True, str(entry.get("reason", "")))
-            for entry in raw.get("rejected", []):
+            for entry in rejected:
                 if not isinstance(entry, dict):
                     continue
                 analysis_id = _entry_id(entry)
