@@ -74,7 +74,8 @@ SECTION_PATTERNS = {
     ),
 }
 CITATION_KEY_RE = re.compile(r"@\w+\{([^,]+),")
-TEX_CITATION_RE = re.compile(r"\\cite[a-zA-Z*]*\{([^}]+)\}")
+# A "]" inside braces does not end an optional note.
+TEX_CITATION_RE = re.compile(r"\\cite[a-zA-Z*]*(?:\s*\[(?>(?:\{[^{}]*\}|[^\]])*)\])*\s*\{([^}]+)\}")
 TEX_INPUT_RE = re.compile(
     r"\\(?:input|include)(?![A-Za-z@])\s*"
     r"(?:\{(?P<braced>[^{}]+)\}|(?P<unbraced>[^\s%{}]+))"
