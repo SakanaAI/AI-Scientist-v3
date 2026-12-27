@@ -475,6 +475,163 @@ def test_reference_outputs_exist_requires_both_files_and_write_bibtex_file_write
     assert "KeyTwo" in text
 
 
+# --- s2_fetch.py --------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def s2_fetch_script() -> Any:
+    return _load_script_module("s2_fetch")
+
+
+def _run_s2_fetch_script(
+    module: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    available: int,
+    min_refs: int,
+    max_refs: int,
+    shared_key: bool = False,
+) -> dict[str, Any]:
+    def _search(
+        query: str, *, limit: int, timeout: int, api_key: str | None
+    ) -> list[dict[str, Any]]:
+        return [{"paperId": f"P{i}", "citationCount": 100 - i} for i in range(available)]
+
+    def _details(paper_id: str, *, timeout: int, api_key: str | None) -> dict[str, Any]:
+        key = "SharedKey" if shared_key else paper_id
+        return {
+            "paperId": paper_id,
+            "title": f"Title {paper_id}",
+            "year": 2024,
+            "venue": "Venue",
+            "citationStyles": {"bibtex": f"@Article{{{key},\n title={{Title {paper_id}}}\n}}"},
+        }
+
+    monkeypatch.setattr(module, "search", _search)
+    monkeypatch.setattr(module, "details", _details)
+    out_bib = tmp_path / "references.bib"
+    out_json = tmp_path / "references_provenance.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "s2_fetch.py",
+            "--query", "test",
+            "--min-refs", str(min_refs),
+            "--max-refs", str(max_refs),
+            "--out-bib", str(out_bib),
+            "--out-json", str(out_json),
+        ],
+    )
+    module.main()
+    return json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def test_s2_fetch_script_collects_up_to_max_refs(
+    s2_fetch_script: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # --max-refs is the collection upper bound, not --min-refs.
+    payload = _run_s2_fetch_script(
+        s2_fetch_script, tmp_path, monkeypatch, available=20, min_refs=2, max_refs=5
+    )
+
+    assert payload["count"] == 5
+    assert [row["citation_key"] for row in payload["references"]] == ["P0", "P1", "P2", "P3", "P4"]
+    assert (tmp_path / "references.bib").read_text(encoding="utf-8").count("@Article{") == 5
+
+    # Equal bounds still collect exactly that many entries.
+    equal = _run_s2_fetch_script(
+        s2_fetch_script, tmp_path, monkeypatch, available=20, min_refs=2, max_refs=2
+    )
+    assert equal["count"] == 2
+
+    # Fewer valid entries than max_refs still succeeds above min_refs.
+    partial = _run_s2_fetch_script(
+        s2_fetch_script, tmp_path, monkeypatch, available=3, min_refs=2, max_refs=5
+    )
+    assert partial["count"] == 3
+
+
+def test_s2_fetch_script_continues_across_queries_until_max_refs(
+    s2_fetch_script: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both the outer and inner guards must use max_refs: the first query
+    # supplies exactly min_refs, and later queries fill up to max_refs.
+    searched: list[str] = []
+    offsets = {"one": 0, "two": 2, "three": 5}
+    counts = {"one": 2, "two": 3, "three": 3}
+
+    def _search(
+        query: str, *, limit: int, timeout: int, api_key: str | None
+    ) -> list[dict[str, Any]]:
+        searched.append(query)
+        start = offsets[query]
+        return [
+            {"paperId": f"P{i}", "citationCount": 100 - i}
+            for i in range(start, start + counts[query])
+        ]
+
+    def _details(paper_id: str, *, timeout: int, api_key: str | None) -> dict[str, Any]:
+        return {
+            "paperId": paper_id,
+            "title": f"Title {paper_id}",
+            "year": 2024,
+            "venue": "Venue",
+            "citationStyles": {"bibtex": f"@Article{{{paper_id},\n title={{Title {paper_id}}}\n}}"},
+        }
+
+    monkeypatch.setattr(s2_fetch_script, "search", _search)
+    monkeypatch.setattr(s2_fetch_script, "details", _details)
+    out_bib = tmp_path / "references.bib"
+    out_json = tmp_path / "references_provenance.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "s2_fetch.py",
+            "--query", "one",
+            "--query", "two",
+            "--query", "three",
+            "--min-refs", "2",
+            "--max-refs", "5",
+            "--out-bib", str(out_bib),
+            "--out-json", str(out_json),
+        ],
+    )
+    s2_fetch_script.main()
+
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["count"] == 5
+    assert [row["citation_key"] for row in payload["references"]] == ["P0", "P1", "P2", "P3", "P4"]
+    assert searched == ["one", "two"]
+
+
+def test_s2_fetch_script_fails_when_below_min_refs(
+    s2_fetch_script: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit, match="Not enough grounded references: 2 < required 3"):
+        _run_s2_fetch_script(
+            s2_fetch_script, tmp_path, monkeypatch, available=2, min_refs=3, max_refs=5
+        )
+    assert not (tmp_path / "references.bib").exists()
+
+
+def test_s2_fetch_script_dedupes_citation_keys_within_max_refs(
+    s2_fetch_script: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit, match="Not enough grounded references: 1 < required 2"):
+        _run_s2_fetch_script(
+            s2_fetch_script,
+            tmp_path,
+            monkeypatch,
+            available=20,
+            min_refs=2,
+            max_refs=5,
+            shared_key=True,
+        )
+
+
 # --- openalex_fetch.py --------------------------------------------------------
 
 

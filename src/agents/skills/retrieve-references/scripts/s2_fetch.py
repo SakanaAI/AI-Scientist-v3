@@ -143,7 +143,7 @@ def main() -> int:
     used_keys: set[str] = set()
     seen_paper_ids: set[str] = set()
     for query in queries:
-        if len(references) >= args.min_refs:
+        if len(references) >= args.max_refs:
             break
         query_candidates: list[dict[str, Any]] = []
         for row in search(query, limit=args.search_limit, timeout=args.timeout_seconds, api_key=api_key):
@@ -163,7 +163,7 @@ def main() -> int:
 
         ranked = sorted(query_candidates, key=lambda item: (-int(item["citation_count"]), item["paper_id"]))
         for row in ranked:
-            if len(references) >= args.min_refs:
+            if len(references) >= args.max_refs:
                 break
             paper_id = str(row["paper_id"])
             seen_paper_ids.add(paper_id)
