@@ -582,6 +582,7 @@ Notes:
   - `execution.max_idea_cycles` is the outer-loop budget.
   - `execution.max_program_evals_per_attempt` caps candidate variants per idea.
   - `execution.resume=true` continues from an existing `paths.results_dir` (only supported with `execution.workers=1`).
+    A cycle whose attempt was interrupted runs again, and its unfinished files move to `_interrupted/`.
   - Pipeline task drafting is the separate `task_drafting` phase. The legacy investigation-only `execution.draft_task_if_missing=true` remains available for direct `agsci investigate` compatibility.
 - Timeouts (`execution.run_timeout_*`, `paper.timeout_*`): hard time limits for each script stage, with a grace window before force-kill.
 - Paper (`paper.*`): enables final paper generation and sets reference bounds.

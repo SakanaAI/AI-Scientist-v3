@@ -1152,6 +1152,17 @@ def run_main_flow(
         )
         state_store.save_best_manifest(results_dir, best_manifest)
 
+    if cfg.execution.resume:
+        reopened = state_store.reopen_interrupted_cycle(
+            results_dir, outer_state, best_program_dir
+        )
+        if reopened is not None:
+            reopened_cycle, interrupted_dir = reopened
+            log_event_fn(
+                "interrupted_cycle_reopened",
+                cycle=reopened_cycle,
+                archive_dir=interrupted_dir,
+            )
     start_cycle = int(outer_state.get("current_cycle", 0)) + 1
     max_program_evals_per_attempt = cfg.execution.max_program_evals_per_attempt
 
