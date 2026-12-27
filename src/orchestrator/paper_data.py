@@ -348,7 +348,7 @@ def _update_program_summary_fields(paper_data: dict[str, Any]) -> dict[str, Any]
         )
 
     best_correct = _best_by_score(correct_programs)
-    best_any = _best_by_score(all_programs)
+    best_any = _best_by_score([row for row in all_programs if not row.get("variant_rejected")])
 
     paper_data["all_programs"] = all_programs
     paper_data["best_correct"] = best_correct
