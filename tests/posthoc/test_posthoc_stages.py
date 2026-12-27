@@ -854,7 +854,7 @@ _UNSAFE_CANDIDATE_CASES: list[tuple[str, dict[str, Any], bool, Callable[[Path, P
     ),
 ]
 
-_SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]]]] = [
+_SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]] | None]] = [
     (
         "top_level_list",
         [{"id": "a1", "accepted": True, "reason": "good"}, {"id": "a2", "accepted": False, "reason": "bad"}],
