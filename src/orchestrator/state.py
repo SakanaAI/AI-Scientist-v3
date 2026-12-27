@@ -643,13 +643,14 @@ def reopen_interrupted_cycle(
     results_dir: Path,
     outer_state: dict[str, Any],
     best_program_dir: Path,
-) -> Path | None:
+) -> tuple[int, Path | None] | None:
     """Give back a cycle whose attempt was cut off, and move its idea out of ``ideas/``.
 
     ``current_cycle`` is saved before the attempt starts, so a process that stops during the
     attempt leaves an idea without an attempt row. That cycle has to run again. The leftovers move
     away, because ``run.sh`` refuses a directory that already has programs and the paper data
-    counts every evaluated program below ``ideas/``. Returns the archive directory, or None when
+    counts every evaluated program below ``ideas/``. Returns ``(cycle, archive_dir)`` when a cycle
+    is reopened (with ``archive_dir`` None if its directories were already moved), or None when
     the last idea has its attempt row.
     """
     ideas = _load_jsonl_records(ideas_history_path(results_dir))
@@ -666,16 +667,24 @@ def reopen_interrupted_cycle(
         # Stopped after the winner was saved: only the row is missing, and the winner stays in place.
         return None
 
+    kept_ideas = [idea for idea in ideas if idea.get("cycle_index") != cycle]
     outer_state["current_cycle"] = cycle - 1
+    if kept_ideas:
+        outer_state["last_idea_id"] = kept_ideas[-1].get("idea_id")
+    else:
+        outer_state.pop("last_idea_id", None)
     save_outer_state(results_dir, outer_state)
-    archive_dir = results_dir / "_interrupted" / f"cycle_{cycle:04d}_{time.time_ns()}"
-    archive_dir.mkdir(parents=True)
-    for path in idea_dirs:
-        path.rename(archive_dir / path.name)
+
+    archive_dir: Path | None = None
+    if idea_dirs:
+        archive_dir = results_dir / "_interrupted" / f"cycle_{cycle:04d}_{time.time_ns()}"
+        archive_dir.mkdir(parents=True)
+        for path in idea_dirs:
+            path.rename(archive_dir / path.name)
     # Last, so that after a stop before this line the next resume finds the row and finishes the move.
-    kept = [json.dumps(idea, sort_keys=True) for idea in ideas if idea.get("cycle_index") != cycle]
+    kept = [json.dumps(idea, sort_keys=True) for idea in kept_ideas]
     write_private_text(ideas_history_path(results_dir), "".join(f"{line}\n" for line in kept))
-    return archive_dir
+    return cycle, archive_dir
 
 
 def archive_for_prune(

@@ -542,6 +542,20 @@ def test_reopening_a_cycle_can_itself_be_interrupted(tmp_path: Path, step: str) 
     assert campaign.run(resume=True) == 0
     assert campaign.attempts() == [(1, 0), (2, 0), (3, 0)]
     assert campaign.ideas() == [1, 2, 3]
+    if step == "write_private_text":
+        assert len(list((campaign.results_dir / "_interrupted").iterdir())) == 1
+
+
+@pytest.mark.parametrize(("stop_in", "expected_last_idea"), [(2, "idea_0001"), (1, None)])
+def test_reopen_rewinds_last_idea_id(
+    tmp_path: Path, stop_in: int, expected_last_idea: str | None
+) -> None:
+    campaign = _Campaign(tmp_path)
+    campaign.stop(resume=False, stop_in=stop_in)
+    campaign.stop(resume=True, generate=Mock(side_effect=KeyboardInterrupt))
+    outer_state = json.loads((campaign.results_dir / "outer_state.json").read_text(encoding="utf-8"))
+    assert outer_state["current_cycle"] == stop_in - 1
+    assert outer_state.get("last_idea_id") == expected_last_idea
 
 
 def test_resume_continues_after_a_finished_cycle(tmp_path: Path) -> None:

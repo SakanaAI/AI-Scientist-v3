@@ -1153,13 +1153,14 @@ def run_main_flow(
         state_store.save_best_manifest(results_dir, best_manifest)
 
     if cfg.execution.resume:
-        interrupted_dir = state_store.reopen_interrupted_cycle(
+        reopened = state_store.reopen_interrupted_cycle(
             results_dir, outer_state, best_program_dir
         )
-        if interrupted_dir is not None:
+        if reopened is not None:
+            reopened_cycle, interrupted_dir = reopened
             log_event_fn(
                 "interrupted_cycle_reopened",
-                cycle=int(outer_state["current_cycle"]) + 1,
+                cycle=reopened_cycle,
                 archive_dir=interrupted_dir,
             )
     start_cycle = int(outer_state.get("current_cycle", 0)) + 1
