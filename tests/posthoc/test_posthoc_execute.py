@@ -437,6 +437,50 @@ def test_execute_retry_restores_pristine_task_bundle(
         assert "mutated" not in (program / "program_0" / "src" / "program.py").read_text(encoding="utf-8")
 
 
+def test_execute_retry_does_not_select_attempt_that_exited_nonzero(tmp_path: Path) -> None:
+    spec = _make_analysis_workspace(tmp_path, "score_landscape")
+    script = _write_fake_execute_script(
+        tmp_path / "fake_failed_retry.sh",
+        extra=(
+            '\nif [[ "$ATTEMPT_ID" == "attempt_1" ]]; then\n'
+            '  printf "mutated" >> "$WORK_DIR/task_bundle/program_0/src/program.py"\n'
+            'else\n'
+            "  exit 1\n"
+            "fi\n"
+        ),
+    )
+
+    result = _run([spec], tmp_path, script, max_attempts_per_analysis=2, checkpoint_mode="optional")[0]
+
+    assert result.status == "failed"
+    assert result.selected_attempt is None
+    assert result.rubric_passed is False
+    assert result.attempts[0].overall_pass is False
+    assert result.exit_code == 1
+
+
+def test_execute_rejects_stale_attempt_id_inherited_by_retry(tmp_path: Path) -> None:
+    spec = _make_analysis_workspace(tmp_path, "score_landscape")
+    script = _write_fake_execute_script(
+        tmp_path / "fake_stale_manifest.sh",
+        extra=(
+            '\nif [[ "$ATTEMPT_ID" == "attempt_1" ]]; then\n'
+            '  printf "mutated" >> "$WORK_DIR/task_bundle/program_0/src/program.py"\n'
+            'else\n'
+            '  cp "$WORK_DIR/../attempt_1/analysis_manifest.json" "$WORK_DIR/analysis_manifest.json"\n'
+            "  exit 1\n"
+            "fi\n"
+        ),
+    )
+
+    result = _run([spec], tmp_path, script, max_attempts_per_analysis=2, checkpoint_mode="optional")[0]
+
+    assert result.status == "failed"
+    assert result.selected_attempt is None
+    assert result.rubric_passed is False
+    assert "attempt_id mismatch" in str(result.attempts[1].manifest_error)
+
+
 def test_execute_rejects_retraining_specs_before_launch_and_emits_identity_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
