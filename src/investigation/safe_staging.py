@@ -383,11 +383,12 @@ def _copy_tree(
             continue
         if stat.S_ISDIR(metadata.st_mode):
             mode = dir_mode if dir_mode is not None else stat.S_IMODE(metadata.st_mode)
-            os.mkdir(child.name, mode, dir_fd=destination_fd)
+            # Keep the destination writable while populating it so a readable
+            # but read-only source directory can be copied; apply the final
+            # mode only after all children are in place.
+            os.mkdir(child.name, mode | 0o700, dir_fd=destination_fd)
             child_fd = os.open(child.name, _DIRECTORY_FLAGS, dir_fd=destination_fd)
             try:
-                if dir_mode is not None:
-                    os.fchmod(child_fd, dir_mode)
                 _copy_tree(
                     child,
                     child_fd,
@@ -395,6 +396,10 @@ def _copy_tree(
                     dir_mode=dir_mode,
                     file_mode=file_mode,
                 )
+                os.fchmod(child_fd, mode)
+            except BaseException:
+                os.fchmod(child_fd, mode | 0o700)
+                raise
             finally:
                 os.close(child_fd)
         elif stat.S_ISREG(metadata.st_mode):
