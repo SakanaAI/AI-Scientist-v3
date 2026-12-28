@@ -233,6 +233,10 @@ def slurm_state(job: str) -> str:
                                 timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"unavailable ({exc.__class__.__name__})"
+    if result.returncode != 0:
+        detail = result.stderr.strip()
+        reason = f"squeue exited {result.returncode}" + (f": {detail}" if detail else "")
+        return f"unavailable ({reason})"
     return result.stdout.strip() or "not in queue (finished, failed, or cancelled; check sacct and the job log)"
 
 

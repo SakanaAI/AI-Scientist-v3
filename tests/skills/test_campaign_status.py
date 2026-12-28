@@ -2,10 +2,14 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO_ROOT / "skills" / "run-campaign" / "scripts"
@@ -141,3 +145,22 @@ def test_non_object_state_files_do_not_crash_the_summary(tmp_path: Path) -> None
     summary = status(run)
 
     assert summary["investigation"]["workers"][0]["cycle"] is None and summary["cost_usd"] is None
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected"),
+    [
+        (0, "RUNNING 1:23 node01\n", "", "RUNNING 1:23 node01"),
+        (0, "", "", "not in queue (finished, failed, or cancelled; check sacct and the job log)"),
+        (1, "", "squeue: error: Unable to contact slurm controller\n",
+         "unavailable (squeue exited 1: squeue: error: Unable to contact slurm controller)"),
+        (2, "partial output", "", "unavailable (squeue exited 2)"),
+    ],
+)
+def test_slurm_state_distinguishes_queue_results_from_errors(
+    returncode: int, stdout: str, stderr: str, expected: str,
+) -> None:
+    slurm_state = runpy.run_path(str(SCRIPTS / "campaign_status.py"))["slurm_state"]
+    result = subprocess.CompletedProcess(["squeue"], returncode, stdout, stderr)
+    with patch.object(subprocess, "run", return_value=result):
+        assert slurm_state("12345") == expected
