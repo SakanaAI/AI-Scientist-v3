@@ -231,6 +231,25 @@ INVALID_QUERY_PLAN_CASES: list[tuple[str, dict[str, Any], str]] = [
 ]
 
 
+@pytest.mark.parametrize("value", [None, [], {}, 123, True])
+@pytest.mark.parametrize("field", ["central_topic", "query", "rationale", "failure_reason"])
+def test_query_plan_rejects_non_text_required_fields(field: str, value: Any) -> None:
+    payload: dict[str, Any] = {
+        "status": "ready",
+        "central_topic": "Demo topic",
+        "queries": [_query("grounded search")],
+    }
+    if field == "failure_reason":
+        payload = {"status": "fail", "failure_reason": value}
+    elif field == "central_topic":
+        payload[field] = value
+    else:
+        payload["queries"][0][field] = value
+
+    with pytest.raises(ValueError, match=field):
+        rqp.validate_reference_query_plan_payload(payload)
+
+
 def test_query_plan_validation_query_texts_and_fail_status_feedback(tmp_path: Path) -> None:
     # accepts grounded queries
     payload = {
