@@ -230,7 +230,7 @@ def _validated_event(
         event[field] = _safe_label(event.get(field), field=field)
     basis = event.get("billing_basis")
     allowed_bases = _BILLING_BASES if version >= 2 else _BILLING_BASES - {"estimated"}
-    if basis not in allowed_bases:
+    if not isinstance(basis, str) or basis not in allowed_bases:
         raise CostTrackingError("invalid billing_basis")
     reported = event.get("reported_cost_usd")
     estimated = event.get("estimated_cost_usd")
