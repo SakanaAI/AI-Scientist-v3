@@ -643,6 +643,30 @@ def test_store_validates_schema_provenance_and_breakdown_consistency(tmp_path: P
             record_events(tmp_path / "rejected", [_event(event_id="contradictory", invocation_id="contradictory", **fields)])
 
 
+@pytest.mark.parametrize("billing_basis", [[], {}], ids=["array", "object"])
+def test_record_events_rejects_non_string_billing_basis(tmp_path: Path, billing_basis: object) -> None:
+    with pytest.raises(CostTrackingError, match="invalid billing_basis"):
+        record_events(tmp_path, [_event(billing_basis=billing_basis)])
+
+
+@pytest.mark.parametrize("billing_basis", [[], {}], ids=["array", "object"])
+def test_invalid_billing_basis_in_ledger_does_not_block_appends(
+    tmp_path: Path, billing_basis: object
+) -> None:
+    first = _event(event_id="first", billing_basis="reported", reported_cost_usd="0.2")
+    record_events(tmp_path, [first])
+    ledger = tmp_path / "metrics" / "cost_events.jsonl"
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(_event(event_id="malformed", billing_basis=billing_basis)) + "\n")
+
+    second = _event(event_id="second", billing_basis="reported", reported_cost_usd="0.3")
+    summary = record_events(tmp_path, [second])
+
+    assert summary["event_count"] == 2
+    assert summary["reported_cost_usd"] == "0.5"
+    assert [row["event_id"] for row in _ledger(tmp_path)] == ["first", "malformed", "second"]
+
+
 def test_store_repairs_damaged_ledger_tails_and_rejects_symlinked_metrics(tmp_path: Path) -> None:
     # a damaged or forged ledger tail is tolerated before appending
     for name, tail, expected_rows in [
