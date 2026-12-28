@@ -361,7 +361,7 @@ def _run_single_analysis(
             status = "timeout"
             break
 
-        if inspection.overall_pass:
+        if exit_code == 0 and inspection.overall_pass:
             selected_attempt = inspection.attempt_id
             status = "completed"
             break
@@ -582,6 +582,9 @@ def _validate_analysis_manifest(
 
     if manifest.get("analysis_id") != spec.analysis_id:
         return False, "analysis_manifest analysis_id mismatch"
+
+    if manifest.get("attempt_id") != attempt_dir.name:
+        return False, "analysis_manifest attempt_id mismatch"
 
     if manifest.get("reran_evaluator") is not False:
         return False, "analysis_manifest reran_evaluator must be false"
