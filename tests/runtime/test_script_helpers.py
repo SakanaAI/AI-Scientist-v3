@@ -696,6 +696,25 @@ def test_atomic_staging_resists_symlink_races_restrictive_old_trees_and_partial_
     assert (work_dir / "skills" / "data.bin").read_bytes() == expected
 
 
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses read-only directory permissions",
+)
+def test_atomic_copy_tree_preserves_readable_readonly_source_dirs(tmp_path: Path) -> None:
+    work_dir = tmp_path / "workspace"
+    work_dir.mkdir()
+    source = tmp_path / "source"
+    (source / "assets").mkdir(parents=True)
+    (source / "assets" / "data.txt").write_text("payload\n", encoding="utf-8")
+    (source / "assets").chmod(0o555)
+    try:
+        atomic_copy_tree(work_dir, "staged", source)
+        assert (work_dir / "staged" / "assets" / "data.txt").read_text(encoding="utf-8") == "payload\n"
+        assert stat.S_IMODE((work_dir / "staged" / "assets").stat().st_mode) == 0o555
+    finally:
+        (source / "assets").chmod(0o755)
+
+
 # ---------------------------------------------------------------------------
 # skill_scope
 # ---------------------------------------------------------------------------
