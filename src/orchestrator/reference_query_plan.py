@@ -43,12 +43,13 @@ def validate_reference_query_plan_payload(
         raise ValueError("reference_query_plan.json must set status to 'ready' or 'fail'")
 
     if status == "fail":
-        failure_reason = str(payload.get("failure_reason", "")).strip()
-        if not failure_reason:
+        failure_reason = payload.get("failure_reason")
+        if not isinstance(failure_reason, str) or not failure_reason.strip():
             raise ValueError("reference_query_plan.json status=fail requires non-empty failure_reason")
         return
 
-    if not str(payload.get("central_topic", "")).strip():
+    central_topic = payload.get("central_topic")
+    if not isinstance(central_topic, str) or not central_topic.strip():
         raise ValueError("reference_query_plan.json missing non-empty central_topic")
 
     query_rows = payload.get("queries")
@@ -63,14 +64,15 @@ def validate_reference_query_plan_payload(
     for idx, row in enumerate(query_rows):
         if not isinstance(row, dict):
             raise ValueError(f"reference_query_plan.json queries[{idx}] must be an object")
-        query = " ".join(str(row.get("query", "")).split()).strip()
-        rationale = " ".join(str(row.get("rationale", "")).split()).strip()
+        query = row.get("query")
+        rationale = row.get("rationale")
         category = str(row.get("category", "")).strip()
-        if not query:
+        if not isinstance(query, str) or not query.strip():
             raise ValueError(f"reference_query_plan.json queries[{idx}] missing non-empty query")
+        query = " ".join(query.split())
         if len(query) > 200:
             raise ValueError(f"reference_query_plan.json queries[{idx}].query exceeds 200 chars")
-        if not rationale:
+        if not isinstance(rationale, str) or not rationale.strip():
             raise ValueError(f"reference_query_plan.json queries[{idx}] missing non-empty rationale")
         if category not in VALID_QUERY_CATEGORIES:
             allowed = ", ".join(sorted(VALID_QUERY_CATEGORIES))
