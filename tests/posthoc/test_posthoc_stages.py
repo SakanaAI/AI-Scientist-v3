@@ -854,7 +854,7 @@ _UNSAFE_CANDIDATE_CASES: list[tuple[str, dict[str, Any], bool, Callable[[Path, P
     ),
 ]
 
-_SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]]]] = [
+_SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]] | None]] = [
     (
         "top_level_list",
         [{"id": "a1", "accepted": True, "reason": "good"}, {"id": "a2", "accepted": False, "reason": "bad"}],
@@ -865,6 +865,16 @@ _SELECTION_DECISION_CASES: list[tuple[str, object, dict[str, tuple[bool, str]]]]
         "legacy_analysis_id_alias",
         {"decisions": [{"analysis_id": "a1", "accepted": True, "reason": "good"}]},
         {"a1": (True, "good")},
+    ),
+    (
+        "partial_schema_accepted_list_rejected_null",
+        {"accepted": [{"id": "a1", "reason": "good"}], "rejected": None},
+        None,
+    ),
+    (
+        "partial_schema_rejected_list_accepted_null",
+        {"accepted": None, "rejected": [{"id": "a1", "reason": "bad"}]},
+        None,
     ),
 ]
 
