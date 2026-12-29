@@ -744,6 +744,62 @@ def test_openalex_main_writes_authors_into_bibtex_and_logs_raw_results(openalex:
     assert '"display_name": "Deep learning"' in stderr_text
 
 
+def _openalex_main_with_searches(
+    openalex: Any, tmp_path: Path, outcomes: list[str | Exception], *, min_refs: int
+) -> tuple[list[str], str | None, int]:
+    """Run main with one query per outcome: a work id, or the error its search raises."""
+    out_bib = tmp_path / "references.bib"
+    argv = ["openalex_fetch.py", "--min-refs", str(min_refs), "--allow-partial-output"]
+    argv += ["--out-bib", str(out_bib), "--out-json", str(tmp_path / "references.json")]
+    for index in range(len(outcomes)):
+        argv += ["--query", f"query {index}"]
+    searches = [
+        outcome
+        if isinstance(outcome, Exception)
+        else [{"id": f"https://openalex.org/{outcome}", "doi": f"https://doi.org/10.1/{outcome}"}]
+        for outcome in outcomes
+    ]
+
+    def _bibtex(doi_url: str) -> str:
+        return f"@article{{{doi_url.rsplit('/', 1)[-1]}, year={{2015}} }}"
+
+    exit_message = None
+    with (
+        patch.object(openalex, "search_openalex", side_effect=searches) as search,
+        patch.object(openalex, "bibtex_for_doi", side_effect=_bibtex),
+        patch.object(sys, "argv", argv),
+    ):
+        try:
+            assert openalex.main() == 0
+        except SystemExit as exc:
+            exit_message = str(exc)
+    entries = out_bib.read_text(encoding="utf-8").split("\n\n") if out_bib.is_file() else []
+    return [str(openalex.bibtex_key(entry)) for entry in entries], exit_message, search.call_count
+
+
+def test_openalex_main_keeps_found_references_when_a_query_fails(openalex: Any, tmp_path: Path) -> None:
+    rate_limited = urllib.error.HTTPError("https://example.test", 429, "Too Many Requests", Message(), None)
+
+    # the other queries still count
+    keys, exit_message, _ = _openalex_main_with_searches(openalex, tmp_path, ["W1", rate_limited, "W2"], min_refs=2)
+    assert keys == ["W1", "W2"]
+    assert exit_message is None
+
+    # too few references: the found one is written as partial output
+    keys, exit_message, _ = _openalex_main_with_searches(openalex, tmp_path, ["W3", TimeoutError()], min_refs=2)
+    assert keys == ["W3"]
+    assert exit_message == "Partial OpenAlex output written: 1 < required 2"
+
+
+def test_openalex_main_stops_after_repeated_query_failures(openalex: Any, tmp_path: Path) -> None:
+    outcomes: list[str | Exception] = ["W1", *[TimeoutError() for _ in range(6)]]
+
+    keys, _, searches = _openalex_main_with_searches(openalex, tmp_path, outcomes, min_refs=2)
+
+    assert keys == ["W1"]
+    assert searches == 1 + openalex.MAX_CONSECUTIVE_QUERY_FAILURES
+
+
 # --- scholarly_fetch.py -------------------------------------------------------
 
 

@@ -16,6 +16,7 @@ from typing import Any
 
 
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
+MAX_CONSECUTIVE_QUERY_FAILURES = 4
 
 
 def utc_now() -> str:
@@ -309,12 +310,22 @@ def main() -> int:
     references: list[dict[str, Any]] = []
     used_keys: set[str] = set()
     used_paper_ids: set[str] = set()
+    consecutive_failures = 0
 
     for query in queries:
         if len(references) >= args.max_refs:
             break
         print(f"[openalex_fetch] query start: {query}", file=sys.stderr, flush=True)
-        works = search_openalex(query, limit=args.search_limit, mailto=args.mailto)
+        try:
+            works = search_openalex(query, limit=args.search_limit, mailto=args.mailto)
+        except Exception as exc:
+            # Keep the references found so far; they are written below.
+            print(f"[openalex_fetch] query failed: {query} | {exc}", file=sys.stderr, flush=True)
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                break
+            continue
+        consecutive_failures = 0
         print(
             f"[openalex_fetch] raw results | query={query}\n"
             + json.dumps(
