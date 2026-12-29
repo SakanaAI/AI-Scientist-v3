@@ -728,6 +728,7 @@ def archive_for_prune(
                 results_directory_fd,
                 name,
                 archive_directory_fd,
+                preserve_existing=True,
             )
             if source_exists:
                 _replace_file_content_at(results_directory_fd, name, b"", source_stat)
@@ -745,6 +746,7 @@ def archive_for_prune(
                         memory_directory_fd,
                         name,
                         archive_directory_fd,
+                        preserve_existing=True,
                     )
                     for name in (GLOBAL_MEMORY_MD_FILE, GLOBAL_MEMORY_JSONL_FILE)
                 }
@@ -799,6 +801,7 @@ def archive_for_parallel_prune(
                 results_directory_fd,
                 name,
                 archive_directory_fd,
+                preserve_existing=True,
             )
             if source_exists:
                 _replace_file_content_at(results_directory_fd, name, b"", source_stat)
@@ -819,6 +822,7 @@ def archive_for_parallel_prune(
                         memory_directory_fd,
                         name,
                         archive_directory_fd,
+                        preserve_existing=True,
                     )
                 _archive_and_reset_conclusions_at(
                     memory_directory_fd,
@@ -870,16 +874,19 @@ def _archive_and_reset_conclusions_at(
             conclusions_directory_fd,
             CONCLUSIONS_FILE,
             archive_subdir_fd,
+            preserve_existing=True,
         )
         history_stat = _archive_regular_file_at(
             conclusions_directory_fd,
             CONCLUSIONS_HISTORY_FILE,
             archive_subdir_fd,
+            preserve_existing=True,
         )
         other_stat = _archive_regular_file_at(
             conclusions_directory_fd,
             OTHER_WORKERS_CONCLUSIONS_FILE,
             archive_subdir_fd,
+            preserve_existing=True,
         )
         _replace_file_content_at(
             conclusions_directory_fd,
@@ -1398,8 +1405,26 @@ def _archive_regular_file_at(
     source_name: str,
     destination_directory_fd: int,
     destination_name: str | None = None,
+    *,
+    preserve_existing: bool = False,
 ) -> os.stat_result | None:
     """Safely archive one regular source entry into a pinned destination."""
+    target_name = destination_name or source_name
+    if preserve_existing and _entry_exists_at(destination_directory_fd, target_name):
+        # A retry of an interrupted prune must not overwrite the archived
+        # content with the already-reset live file. Prune runs synchronously in
+        # the campaign loop; on failure the campaign aborts before any further
+        # writes, so an existing non-empty archive is authoritative.
+        try:
+            dest_stat = os.stat(
+                target_name, dir_fd=destination_directory_fd, follow_symlinks=False
+            )
+            if stat.S_ISREG(dest_stat.st_mode) and dest_stat.st_size > 0:
+                return os.stat(
+                    source_name, dir_fd=source_directory_fd, follow_symlinks=False
+                )
+        except FileNotFoundError:
+            return None
     opened_file = _open_regular_file_for_read_at(source_directory_fd, source_name)
     if opened_file is None:
         return None
@@ -1407,7 +1432,7 @@ def _archive_regular_file_at(
     with os.fdopen(descriptor, "rb") as source:
         _atomic_copy_regular_file_at(
             destination_directory_fd,
-            destination_name or source_name,
+            target_name,
             source,
             stat.S_IMODE(source_stat.st_mode),
         )
