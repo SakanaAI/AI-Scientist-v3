@@ -112,3 +112,33 @@ def test_preserve_existing_still_populates_empty_archive_destination(tmp_path):
     assert (
         archive_dir / state.IDEAS_HISTORY_FILE
     ).read_text(encoding="utf-8") == '{"idea": "fresh"}\n'
+
+
+def test_preserve_existing_rejects_non_regular_source(tmp_path):
+    archive_dir = tmp_path / "archive"
+    source_dir = tmp_path / "source"
+    archive_dir.mkdir()
+    source_dir.mkdir()
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("untouched\n", encoding="utf-8")
+    (archive_dir / state.IDEAS_HISTORY_FILE).write_text('{"idea": "archived"}\n', encoding="utf-8")
+    (source_dir / state.IDEAS_HISTORY_FILE).symlink_to(outside)
+
+    source_fd = state._open_memory_directory_no_follow(source_dir)
+    archive_fd = state._open_memory_directory_no_follow(archive_dir)
+    try:
+        result = state._archive_regular_file_at(
+            source_fd,
+            state.IDEAS_HISTORY_FILE,
+            archive_fd,
+            preserve_existing=True,
+        )
+    finally:
+        os.close(source_fd)
+        os.close(archive_fd)
+
+    assert result is None
+    assert (archive_dir / state.IDEAS_HISTORY_FILE).read_text(
+        encoding="utf-8"
+    ) == '{"idea": "archived"}\n'
+    assert outside.read_text(encoding="utf-8") == "untouched\n"

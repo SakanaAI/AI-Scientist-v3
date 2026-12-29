@@ -1420,9 +1420,14 @@ def _archive_regular_file_at(
                 target_name, dir_fd=destination_directory_fd, follow_symlinks=False
             )
             if stat.S_ISREG(dest_stat.st_mode) and dest_stat.st_size > 0:
-                return os.stat(
-                    source_name, dir_fd=source_directory_fd, follow_symlinks=False
+                opened_file = _open_regular_file_for_read_at(
+                    source_directory_fd, source_name
                 )
+                if opened_file is None:
+                    return None
+                descriptor, source_stat = opened_file
+                os.close(descriptor)
+                return source_stat
         except FileNotFoundError:
             return None
     opened_file = _open_regular_file_for_read_at(source_directory_fd, source_name)
