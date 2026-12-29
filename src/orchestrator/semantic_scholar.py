@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -312,7 +313,9 @@ def _read_json(url: str, *, api_key: str | None, timeout_seconds: int) -> dict[s
                 time.sleep(max(0.5, min(wait_seconds, 20.0)))
                 continue
             raise SemanticScholarError(f"Semantic Scholar HTTP {exc.code} for {url}") from exc
-        except urllib.error.URLError as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # urlopen wraps connect errors in URLError, but not a timeout or a dropped
+            # connection while waiting for the response.
             raise SemanticScholarError(f"Semantic Scholar request failed for {url}: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise SemanticScholarError(f"Invalid JSON from Semantic Scholar for {url}: {exc}") from exc

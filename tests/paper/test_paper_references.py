@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
 import sys
 import time
 import urllib.error
+import urllib.request
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -450,6 +452,34 @@ def test_retrieve_bibtex_entries_dedupes_stops_early_logs_progress_and_fails_whe
         pytest.raises(s2.SemanticScholarError),
     ):
         s2.retrieve_bibtex_entries(queries=["rate limited query"], min_refs=3, max_refs=3)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("The read operation timed out"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        http.client.IncompleteRead(b"{"),
+    ],
+    ids=["read-timeout", "closed-connection", "cut-off-body"],
+)
+def test_retrieve_bibtex_entries_skips_a_query_that_gets_no_full_response(error: Exception) -> None:
+    def _urlopen(request: urllib.request.Request, *, timeout: int) -> io.BytesIO:
+        if "query=slow" in request.full_url:
+            raise error
+        if "/paper/search?" in request.full_url:
+            payload: dict[str, object] = {"data": [{"paperId": "paper_a", "citationCount": 10}]}
+        else:
+            payload = _s2_paper("paper_a")
+        return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    with patch("src.orchestrator.semantic_scholar.urllib.request.urlopen", side_effect=_urlopen):
+        refs, _ = s2.retrieve_bibtex_entries(queries=["slow", "fast"], min_refs=1, max_refs=1)
+        assert [row["paper_id"] for row in refs] == ["paper_a"]
+
+        # paper.sh only tries OpenAlex and scholarly after a SemanticScholarError
+        with pytest.raises(s2.SemanticScholarError, match="request failed"):
+            s2.retrieve_bibtex_entries(queries=["slow"], min_refs=1, max_refs=1)
 
 
 def test_reference_outputs_exist_requires_both_files_and_write_bibtex_file_writes_entries(tmp_path: Path) -> None:
