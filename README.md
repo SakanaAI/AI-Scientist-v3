@@ -321,7 +321,7 @@ for everything else.
   phases, paper inputs, and consent for external review. It then runs the
   preflight checks and writes a local or Slurm launch script, which it submits
   only after your go-ahead. It reports progress with a status summary
-  (`scripts/campaign_status.py`) and resumes or wraps up the run.
+  ([`campaign_status.py`](skills/run-campaign/scripts/campaign_status.py)) and resumes or wraps up the run.
 
 Both skills need a clone of this repo with `uv sync` done, because their
 scripts use the harness code. Install them by linking the skill folders into
