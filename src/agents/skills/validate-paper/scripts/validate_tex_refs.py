@@ -283,9 +283,12 @@ def _visible_tex_text(tex_text: str) -> str:
     return re.sub(r"\s+", " ", visible).strip()
 
 
+def _structural_tex(tex_text: str) -> str:
+    return _strip_false_conditionals(_mask_tex_verbatim(_strip_tex_comments(tex_text)))
+
+
 def validate_supplementary_information(tex_text: str) -> list[str]:
-    uncommented_tex = _strip_tex_comments(tex_text)
-    structural_tex = _strip_false_conditionals(_mask_tex_verbatim(uncommented_tex))
+    structural_tex = _structural_tex(tex_text)
     heading_match = SUPPLEMENT_HEADING_RE.search(structural_tex)
     appendix_matches = list(re.finditer(r"\\appendix\b", structural_tex))
     appendix_before_heading = _last_match_before(appendix_matches, heading_match)
@@ -438,17 +441,19 @@ def main() -> int:
     tex_text = Path(args.tex).read_text(encoding="utf-8")
     bib_text = Path(args.bib).read_text(encoding="utf-8")
 
-    missing_sections = [
-        name for name, pattern in SECTION_PATTERNS.items() if not pattern.search(tex_text)
-    ]
-    if missing_sections:
-        raise SystemExit(f"Missing required sections: {missing_sections}")
+    structural_tex = _structural_tex(tex_text)
 
     supplementary_errors = validate_supplementary_information(tex_text)
     if supplementary_errors:
         raise SystemExit(
             "Supplementary Information validation failed: " + "; ".join(supplementary_errors)
         )
+
+    missing_sections = [
+        name for name, pattern in SECTION_PATTERNS.items() if not pattern.search(structural_tex)
+    ]
+    if missing_sections:
+        raise SystemExit(f"Missing required sections: {missing_sections}")
 
     bib_keys = {
         match.group(1).strip() for match in KEY_RE.finditer(bib_text) if match.group(1).strip()
@@ -457,7 +462,7 @@ def main() -> int:
         raise SystemExit("No citation keys found in bib file.")
 
     cited_keys: set[str] = set()
-    for match in CITE_RE.finditer(tex_text):
+    for match in CITE_RE.finditer(structural_tex):
         for part in match.group(1).split(","):
             key = part.strip()
             if key:
