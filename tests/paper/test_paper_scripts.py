@@ -956,6 +956,28 @@ TEX_CASES = [
         _wrap_tail("\\iffalse\n\\ifExternal\n{Nested disabled branch.}\n\\fi\n", _NESTED_DISABLED_SUFFIX),
         (MISSING_SI_HEADING,), id="fake-si-under-external-conditional",
     ),
+    pytest.param(
+        VALID_TEX.replace("\\section{Related Work}Related.\n", "\\section{Related Work}Related.\n% \\cite{Missing2024}\n"),
+        (), id="ignores-commented-unknown-cite",
+    ),
+    pytest.param(
+        VALID_TEX.replace(
+            "\\section{Method}Method.\n",
+            "\\section{Method}\\begin{verbatim}\\cite{Missing2024}\\end{verbatim}\nMethod.\n",
+        ),
+        (), id="ignores-verbatim-unknown-cite",
+    ),
+    pytest.param(
+        VALID_TEX.replace(
+            "\\section{Method}Method.\n",
+            "\\section{Method}\\iffalse\\cite{Missing2024}\\fi\nMethod.\n",
+        ),
+        (), id="ignores-iffalse-unknown-cite",
+    ),
+    pytest.param(
+        VALID_TEX.replace("\\section{Results}Results.\n", "% \\section{Results}Results.\n"),
+        ("Missing required sections", "results"), id="rejects-commented-required-section",
+    ),
 ]
 
 
