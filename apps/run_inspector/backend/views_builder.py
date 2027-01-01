@@ -7,9 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from .discovery import (
+    ATTEMPT_DIR_RE,
+    PROGRAM_DIR_RE,
     DiscoveredRun,
     Idea,
     Worker,
+    _extract_index_from_name,
     _load_json_dict,
     _load_jsonl_dicts,
     idea_node_id,
@@ -131,6 +134,26 @@ def _best_rubric_status_for_idea(idea: Idea) -> dict[str, Any] | None:
     return best_rs
 
 
+def _attempt_sort_key(path: Path) -> tuple[int, int, str]:
+    index = _extract_index_from_name(path.name, ATTEMPT_DIR_RE)
+    if index is not None:
+        return (0, index, path.name)
+    return (1, 0, path.name)
+
+
+def _program_dirs_sorted(parent_dir: Path) -> list[Path]:
+    indexed: list[tuple[int, str, Path]] = []
+    for child in parent_dir.iterdir():
+        if not child.is_dir():
+            continue
+        match = PROGRAM_DIR_RE.match(child.name)
+        if match is None:
+            continue
+        indexed.append((int(match.group(1)), child.name, child))
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in indexed]
+
+
 def _attempt_dirs(idea_path: Path) -> list[Path]:
     """Return sorted attempt directories under an idea path."""
     if not idea_path.is_dir():
@@ -139,7 +162,7 @@ def _attempt_dirs(idea_path: Path) -> list[Path]:
     for child in idea_path.iterdir():
         if child.is_dir() and child.name.endswith("_attempt"):
             dirs.append(child)
-    return sorted(dirs, key=lambda d: d.name)
+    return sorted(dirs, key=_attempt_sort_key)
 
 
 def _idea_best_score(idea: Idea) -> float | None:
@@ -432,26 +455,14 @@ def _find_best_program_dir(idea_path: Path) -> str | None:
     attempt_dirs = _attempt_dirs(idea_path)
     if not attempt_dirs:
         # No attempt sub-dirs – look for program_N dirs directly
-        from .discovery import PROGRAM_DIR_RE
-
-        prog_dirs = sorted(
-            [d for d in idea_path.iterdir() if d.is_dir() and PROGRAM_DIR_RE.match(d.name)],
-            key=lambda d: d.name,
-        )
-        for program_dir in reversed(prog_dirs):
+        for program_dir in reversed(_program_dirs_sorted(idea_path)):
             if _looks_like_program_dir(program_dir):
                 return str(program_dir)
         return None
 
     # Use last attempt, last program
     for attempt_dir in reversed(attempt_dirs):
-        from .discovery import PROGRAM_DIR_RE
-
-        prog_dirs = sorted(
-            [d for d in attempt_dir.iterdir() if d.is_dir() and PROGRAM_DIR_RE.match(d.name)],
-            key=lambda d: d.name,
-        )
-        for program_dir in reversed(prog_dirs):
+        for program_dir in reversed(_program_dirs_sorted(attempt_dir)):
             if _looks_like_program_dir(program_dir):
                 return str(program_dir)
     return None
