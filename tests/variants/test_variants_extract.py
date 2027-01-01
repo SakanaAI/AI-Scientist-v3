@@ -12,6 +12,7 @@ from src.variants_pipeline.custom_baselines import (
     _parse_baseline_markdown,
     _prettify_name,
     _sanitize_folder_name,
+    _split_frontmatter,
     load_custom_baselines,
 )
 from src.variants_pipeline.extract import BundleValidationError, _apply_baseline_override, extract_bundle
@@ -469,6 +470,66 @@ def test_load_custom_baselines_mixed_files_and_folders_and_duplicates(tmp_path: 
     md_file = _write_md(tmp_path / "a.md", "variant_id: baseline_dfa")
     with pytest.raises(ValueError, match="Duplicate variant_id"):
         load_custom_baselines([md_file, folder])
+
+
+def test_custom_baseline_frontmatter_handles_dashes_crlf_invalid_yaml_and_scalar_lists(
+    tmp_path: Path,
+):
+    # Frontmatter with a line starting with '----', CRLF endings, scalar string
+    # target_components, and null implementation_plan
+    crlf_md = tmp_path / "crlf_dashes.md"
+    crlf_md.write_bytes(
+        (
+            "---\r\n"
+            "variant_id: baseline_dashed\r\n"
+            'hypothesis: "first line\r\n'
+            '----\r\n'
+            'second line"\r\n'
+            "target_components: optimizer\r\n"
+            "implementation_plan:\r\n"
+            "---\r\n"
+            "\r\n"
+            "## Description\r\n"
+            "Body text.\r\n"
+        ).encode("utf-8")
+    )
+    candidate = _parse_baseline_markdown(crlf_md)
+    assert candidate.variant_id == "baseline_dashed"
+    assert candidate.hypothesis == "first line ---- second line"
+    assert candidate.target_components == ["optimizer"]
+    assert candidate.implementation_plan == []
+    assert candidate.description_body == "## Description\nBody text."
+
+    # Single-line '---' without newline raises a clean ValueError (not raw substring error)
+    with pytest.raises(ValueError, match="no closing '---' delimiter"):
+        _split_frontmatter("---", tmp_path / "only_open.md")
+
+    # CRLF frontmatter strips the closing delimiter line cleanly (matching LF behavior)
+    fm_crlf, body_crlf = _split_frontmatter(
+        "---\r\nvariant_id: baseline_crlf\r\n---\r\n\r\n## Body\r\n",
+        tmp_path / "crlf.md",
+    )
+    fm_lf, body_lf = _split_frontmatter(
+        "---\nvariant_id: baseline_crlf\n---\n\n## Body\n",
+        tmp_path / "lf.md",
+    )
+    assert body_crlf == "\r\n## Body\r\n"
+    assert body_crlf.replace("\r\n", "\n") == body_lf
+    assert fm_crlf.replace("\r\n", "\n") == fm_lf
+
+    # Malformed YAML inside optional folder baseline.md raises ValueError and falls back cleanly
+    folder = _make_folder_baseline(
+        tmp_path / "bad_yaml" / "my_baseline",
+        **{
+            "baseline.md": "---\nvariant_id: [unclosed\n---\nBody\n",
+            "README.md": "# README fallback\n",
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid YAML"):
+        _parse_baseline_markdown(folder / "baseline.md")
+    folder_candidate = _load_folder_baseline(folder)
+    assert folder_candidate.variant_id == "baseline_my_baseline"
+    assert folder_candidate.description_body == "# README fallback"
 
 
 # ---------------------------------------------------------------------------

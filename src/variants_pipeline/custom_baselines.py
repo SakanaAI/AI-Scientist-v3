@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -94,12 +95,28 @@ def load_custom_baselines(paths: list[Path]) -> list[VariantCandidate]:
     return candidates
 
 
+def _normalize_str_list(value: Any) -> list[str]:
+    """Normalize a YAML list-or-string metadata field without splitting strings into chars."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    text = str(value).strip()
+    return [text] if text else []
+
+
 def _parse_baseline_markdown(path: Path) -> VariantCandidate:
     """Parse a single markdown file into a ``VariantCandidate``."""
     text = path.read_text(encoding="utf-8")
     frontmatter, body = _split_frontmatter(text, path)
 
-    meta = yaml.safe_load(frontmatter)
+    try:
+        meta = yaml.safe_load(frontmatter)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter in {path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise ValueError(f"YAML frontmatter in {path} is not a mapping")
 
@@ -135,8 +152,8 @@ def _parse_baseline_markdown(path: Path) -> VariantCandidate:
     relevance_reason = str(meta.get("relevance_reason", ""))
     feasibility_reason = str(meta.get("feasibility_reason", ""))
 
-    target_components = [str(c) for c in meta.get("target_components", [])]
-    implementation_plan = [str(s) for s in meta.get("implementation_plan", [])]
+    target_components = _normalize_str_list(meta.get("target_components"))
+    implementation_plan = _normalize_str_list(meta.get("implementation_plan"))
 
     return VariantCandidate(
         variant_id=variant_id,
@@ -257,25 +274,23 @@ def _split_frontmatter(text: str, path: Path) -> tuple[str, str]:
     Returns ``(frontmatter_yaml, body_markdown)``.
     """
     stripped = text.lstrip()
-    if not stripped.startswith("---"):
+    lines = stripped.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
         raise ValueError(
             f"File {path} does not contain YAML frontmatter "
             f"(expected '---' delimiter at the start)"
         )
 
-    # Find the closing ---
-    first_newline = stripped.index("\n")
-    rest = stripped[first_newline + 1 :]
-    closing = rest.find("\n---")
-    if closing == -1:
+    # Find the closing standalone --- delimiter line.
+    closing_index = next(
+        (idx for idx in range(1, len(lines)) if lines[idx].strip() == "---"),
+        None,
+    )
+    if closing_index is None:
         raise ValueError(
             f"File {path} has an opening '---' but no closing '---' delimiter"
         )
 
-    frontmatter = rest[:closing]
-    body = rest[closing + 4 :]  # skip \n---
-    # Strip the rest of the closing --- line (e.g. trailing whitespace/newline)
-    if body and body[0] == "\n":
-        body = body[1:]
-
+    frontmatter = "".join(lines[1:closing_index])
+    body = "".join(lines[closing_index + 1 :])
     return frontmatter, body
