@@ -206,23 +206,26 @@ def _visible_tex_commands(tex_text: str) -> str:
     return mask_false_conditionals(without_verbatim)
 
 
+def _has_graphics_suffix(path: Path) -> bool:
+    return path.suffix.casefold() in GRAPHICS_SUFFIXES
+
+
 def candidate_graphics_paths(raw_path: str) -> set[str]:
     """Normalize includegraphics references to comparable relative paths."""
     path = Path(raw_path)
-    if path.suffix:
+    if _has_graphics_suffix(path):
         return {path.as_posix()}
-    return {(path.with_suffix(extension)).as_posix() for extension in GRAPHICS_SUFFIXES}
+    base = path.as_posix()
+    return {f"{base}{extension}" for extension in GRAPHICS_SUFFIXES}
 
 
 def ordered_candidate_graphics_paths(raw_path: str) -> tuple[str, ...]:
     """Return graphics candidates in deterministic TeX extension order."""
     path = Path(raw_path)
-    if path.suffix:
+    if _has_graphics_suffix(path):
         return (path.as_posix(),)
-    return tuple(
-        (path.with_suffix(extension)).as_posix()
-        for extension in PDFLATEX_GRAPHICS_SUFFIXES
-    )
+    base = path.as_posix()
+    return tuple(f"{base}{extension}" for extension in PDFLATEX_GRAPHICS_SUFFIXES)
 
 
 def resolve_graphics_references(

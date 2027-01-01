@@ -1094,6 +1094,65 @@ def test_validation_resolves_graphicspath_and_extension_order(tmp_path: Path) ->
     )
 
 
+def test_graphics_resolution_handles_extensionless_dotted_filenames(tmp_path: Path) -> None:
+    from src.orchestrator import tex_graphics
+
+    assert tex_graphics.candidate_graphics_paths("figures/exp_0.5") == {
+        f"figures/exp_0.5{ext}" for ext in tex_graphics.GRAPHICS_SUFFIXES
+    }
+    assert tex_graphics.ordered_candidate_graphics_paths("figures/exp_0.5") == tuple(
+        f"figures/exp_0.5{ext}" for ext in tex_graphics.PDFLATEX_GRAPHICS_SUFFIXES
+    )
+    assert tex_graphics.ordered_candidate_graphics_paths("figures/exp_0.5.png") == (
+        "figures/exp_0.5.png",
+    )
+
+    root = _sub(tmp_path, "dotted_pdf")
+    (root / "figures").mkdir()
+    (root / "figures" / "exp_0.5.pdf").write_bytes(b"%PDF-1.4\n")
+    write_png(root / "figures" / "exp_0.5.png", width=1600, height=1000)
+    write_manifest(
+        root,
+        [
+            {
+                "figure_id": "exp_0_5",
+                "figure_type": "bar",
+                "path_pdf": "figures/exp_0.5.pdf",
+                "path_png": "figures/exp_0.5.png",
+                "n_panels": 1,
+                "panels_per_row": 1,
+                "categories_per_panel": [2],
+                "series_per_panel": [2],
+                "max_label_chars": 8,
+                "font_sizes": {"title": 12, "axis": 10, "ticks": 9, "legend": 9},
+                "uses_abbrev_labels": False,
+                "uses_progression": False,
+                "source_ids": [],
+                "generator": "matplotlib",
+                "placement": "full_width",
+            }
+        ],
+    )
+    report = _validate(root, tex_text=r"\includegraphics{figures/exp_0.5}")
+    assert not any("Unsafe figure reference" in error for error in report["errors"])
+    assert not any("missing from figure_manifest.json" in error for error in report["errors"])
+    assert not any("references raster PNG" in error for error in report["errors"])
+
+    resolutions = tex_graphics.resolve_graphics_references(
+        r"\includegraphics{figures/exp_0.5}", root
+    )
+    assert len(resolutions) == 1
+    assert resolutions[0].resolved_path == "figures/exp_0.5.pdf"
+    assert resolutions[0].explicitly_png is False
+
+    gp_resolutions = tex_graphics.resolve_graphics_references(
+        r"\graphicspath{{figures/}}\includegraphics{exp_0.5}", root
+    )
+    assert len(gp_resolutions) == 1
+    assert gp_resolutions[0].resolved_path == "figures/exp_0.5.pdf"
+    assert gp_resolutions[0].explicitly_png is False
+
+
 def test_bounded_tex_reader_rejects_oversized_input_and_symlink(tmp_path: Path) -> None:
     from src.orchestrator import tex_graphics
 
