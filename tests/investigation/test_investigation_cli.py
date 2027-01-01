@@ -535,6 +535,33 @@ def test_load_instructions_output_dir_markers_and_best_program_selection(tmp_pat
     assert best[3]
 
 
+def test_find_best_program_in_experiment_ignores_bool_and_non_finite_scores(tmp_path: Path) -> None:
+    invalid_exp = tmp_path / "invalid_only"
+    for idx, raw_score in enumerate(("true", "Infinity", "-Infinity", "NaN", "1" + "0" * 400)):
+        program = invalid_exp / f"program_{idx}"
+        program.mkdir(parents=True)
+        make_program_dir(program, content="x")
+        (program / "metrics.json").write_text(f'{{"combined_score": {raw_score}}}', encoding="utf-8")
+        (program / "correct.json").write_text(json.dumps({"correct": True}), encoding="utf-8")
+
+    assert investigation_cli.find_best_program_in_experiment(invalid_exp) is None
+
+    mixed_exp = tmp_path / "mixed"
+    for idx, (raw_score, correct) in enumerate(
+        (("true", True), ("Infinity", True), ("NaN", True), ("4.25", True))
+    ):
+        program = mixed_exp / f"program_{idx}"
+        program.mkdir(parents=True)
+        make_program_dir(program, content="x")
+        (program / "metrics.json").write_text(f'{{"combined_score": {raw_score}}}', encoding="utf-8")
+        (program / "correct.json").write_text(json.dumps({"correct": correct}), encoding="utf-8")
+
+    best = investigation_cli.find_best_program_in_experiment(mixed_exp)
+    assert best is not None
+    assert best[0].name == "program_3"
+    assert best[2] == pytest.approx(4.25)
+
+
 # ---------------------------------------------------------------------------
 # Agent command construction
 # ---------------------------------------------------------------------------

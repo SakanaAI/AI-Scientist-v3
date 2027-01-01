@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+import math
 import os
 import shutil
 import stat
@@ -448,6 +449,16 @@ def evaluation_results_complete(program_dir: Path) -> bool:
     )
 
 
+def _finite_score(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        score = float(value)
+    except OverflowError:
+        return None
+    return score if math.isfinite(score) else None
+
+
 def find_best_program_in_experiment(
     experiment_dir: Path,
 ) -> tuple[Path, str, float, bool] | None:
@@ -465,9 +476,9 @@ def find_best_program_in_experiment(
         if not metrics or not correctness:
             continue
 
-        score = metrics.get("combined_score")
+        score_f = _finite_score(metrics.get("combined_score"))
         correct = correctness.get("correct")
-        if not isinstance(score, (int, float)):
+        if score_f is None:
             continue
         if correct is not True:
             continue
@@ -482,7 +493,6 @@ def find_best_program_in_experiment(
         except (ProgramSpecError, ValueError):
             continue
 
-        score_f = float(score)
         if best_score is None or score_f > best_score:
             best_score = score_f
             best_path = program_dir
