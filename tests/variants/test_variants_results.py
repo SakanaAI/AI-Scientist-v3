@@ -139,6 +139,39 @@ def test_merge_csvs_column_union_empty_list_and_corrupt_file(tmp_path: Path) -> 
     assert _merge_csvs([(good, {}), (bad, {})], tmp_path / "merged_corrupt.csv") >= 1
 
 
+def test_merge_csvs_preserves_data_for_whitespace_padded_headers(tmp_path: Path) -> None:
+    padded = tmp_path / "padded.csv"
+    padded.write_text(
+        "variant_id, combined_score , extra_metric \nablation_a,0.91,42\n",
+        encoding="utf-8",
+    )
+    clean = tmp_path / "clean.csv"
+    _write_csv(
+        clean,
+        ["variant_id", "combined_score", "other_metric"],
+        [{"variant_id": "control_best", "combined_score": "0.95", "other_metric": "7"}],
+    )
+    out = tmp_path / "merged.csv"
+
+    assert _merge_csvs([(padded, {}), (clean, {})], out) == 2
+    headers, rows = _read_csv(out)
+    assert headers == ["variant_id", "combined_score", "extra_metric", "other_metric"]
+    assert rows == [
+        {
+            "variant_id": "ablation_a",
+            "combined_score": "0.91",
+            "extra_metric": "42",
+            "other_metric": "",
+        },
+        {
+            "variant_id": "control_best",
+            "combined_score": "0.95",
+            "extra_metric": "",
+            "other_metric": "7",
+        },
+    ]
+
+
 def test_aggregate_variant_csvs_merges_variants_and_handles_missing_dir(tmp_path: Path) -> None:
     # full aggregation across variants with differing columns
     root = tmp_path / "full"
