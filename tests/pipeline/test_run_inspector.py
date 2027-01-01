@@ -447,6 +447,30 @@ def test_ancestor_programs_list_spec_layout_program_dirs(tmp_path: Path) -> None
     assert [p.program_info for p in ancestor.programs] == [ancestor.program_info]
 
 
+def test_views_builder_sorts_attempt_and_program_dirs_numerically(tmp_path: Path) -> None:
+    from apps.run_inspector.backend.views_builder import _attempt_dirs, _find_best_program_dir
+
+    # Multi-digit attempt dirs and program dirs pick 10_attempt/program_10 over 2_attempt/program_9
+    idea_with_attempts = tmp_path / "idea_attempts"
+    for attempt_name in ("2_attempt", "10_attempt"):
+        for prog_name in ("program_9", "program_10"):
+            _program(idea_with_attempts / attempt_name / prog_name, score=1.0, spec=False)
+
+    assert [d.name for d in _attempt_dirs(idea_with_attempts)] == ["2_attempt", "10_attempt"]
+    best_in_attempts = _find_best_program_dir(idea_with_attempts)
+    assert best_in_attempts is not None
+    assert Path(best_in_attempts).relative_to(idea_with_attempts).as_posix() == "10_attempt/program_10"
+
+    # Multi-digit program dirs directly under idea dir (no attempt subdirs)
+    flat_idea = tmp_path / "idea_flat"
+    for prog_name in ("program_0", "program_9", "program_10"):
+        _program(flat_idea / prog_name, score=1.0, spec=False)
+
+    best_flat = _find_best_program_dir(flat_idea)
+    assert best_flat is not None
+    assert Path(best_flat).relative_to(flat_idea).as_posix() == "program_10"
+
+
 # ---------------------------------------------------------------------------
 # endpoint routes (called directly; ASGI threadpool can deadlock in the sandbox)
 # ---------------------------------------------------------------------------
