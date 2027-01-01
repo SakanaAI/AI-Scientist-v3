@@ -430,6 +430,8 @@ def _merge_csvs(
             try:
                 with open(csv_path, newline="", encoding="utf-8") as in_f:
                     reader = csv.DictReader(in_f)
+                    if reader.fieldnames is not None:
+                        reader.fieldnames = [h.strip() for h in reader.fieldnames]
                     for row in reader:
                         filled_row = {col: row.get(col, "") for col in ordered_columns}
                         filled_row.update(extra_cols)
